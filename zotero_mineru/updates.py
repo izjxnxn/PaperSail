@@ -23,7 +23,7 @@ LATEST = PROJECT + "/releases/latest"
 API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 PLUGIN = "mineru-zotero-bridge.xpi"
 PLUGIN_ID = "mineru-bridge@local.zotero"
-PLUGIN_VERSION = "2.3.4"
+PLUGIN_VERSION = "2.3.5"
 UPDATE_URL = LATEST + "/download/updates.json"
 LIMIT = 512 * 1024 * 1024
 

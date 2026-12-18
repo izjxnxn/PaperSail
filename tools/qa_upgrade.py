@@ -22,13 +22,22 @@ from zotero_mineru.upgrade import DB, MARKER
 from tools.package_release import digest
 
 HISTORY = {
+    "2.8.9": "b19d5ff227d162fd4ff0d024181af9f1d2db6b266098cefbb241a6c6726cbc3a",
+    "2.8.12": "90921b58ab8f8b2ba1c17d5566bec36aeea249260729ddf83e79c647a1a19af1",
+    "2.8.11": "fc9dc4e6869f7fb1e28892e9ab09ef9db1eabbccbb950ec6d870dac6eabb62b1",
     "2.8.8": "26b5d320661bcce2e7633a7c6ced03c4b870111727c8330e1fd1a7a5a754b8b0",
     "2.8.7": "818e792838c0f1a767d54e3135ba4fbd6b6068933d55ff99f76ed18a22076843",
     "2.8.5": "c8fbccbf184c0423d1e238ebf5a7391e7bd87c1e85c5b54b59a17a5c00cf9a8e",
     "2.8.6": "59ef01c33e84a801ee6fbabee63a6328c67113bb0ca156e24c861954881539e0",
 }
 INSTALLERS = {
+    "2.8.9": ("8a716faf3467ec0c3a4b39c6bbf47fc31c09088677c406e9d2de39e941f58abc",
+              "48e59cc05b5dd5b8f1b7f5046112588d4a23d0bbc746b9b05ef4a2f3390e1be1"),
+    "2.8.12": ("3b5d38d7cc54de64a24d6db3d7c5458e6ae8e97c64eaa3e209f45b3ecf2dceee",
+               "1e79ee5302f5a898ef9ecf1223515533f6737313cdcff6704fd3e210d723591e"),
     # SHA-256 of the historical installer and its installed executable.
+    "2.8.11": ("e2142fb071ee47275cf65a3ac858c7d821ba35eab0c9b7f91b0fc9567838ee7e",
+               "dd782fcd8b722036772390de2e763e7e6cc345c76b9419b02a9e832d6a1abc25"),
     "2.8.7": ("0b096061fb6f46e1ef59c75ca83f9712bd28bb44a11ba88ce2a0871a5995280a",
               "458882a21ab370c3fbcce49c97177c169f6264a521bc4f08ae6e783ce826cbe9"),
     "2.8.8": ("b4a90958d6ff23ac46ea8cb4c18d7950c76397fcb29c47f40762aeed9f711883",

@@ -82,6 +82,361 @@ class CheckboxTests(unittest.TestCase):
     def row(self, key):
         return next(n for n, r in enumerate(self.window._rows) if r["key"] == key)
 
+    def test_theme_override_tracking_and_persistence(self):
+        w = self.window
+        from zotero_mineru.design import DARK, STYLE
+        hints = APP.styleHints()
+        try:
+            for value, system, expected in (
+                ("light", Qt.ColorScheme.Dark, STYLE), ("dark", Qt.ColorScheme.Light, DARK),
+                ("system", Qt.ColorScheme.Dark, DARK), ("system", Qt.ColorScheme.Light, STYLE)):
+                w.theme.setCurrentIndex(w.theme.findData(value))
+                hints.colorSchemeChanged.emit(system)
+                APP.processEvents()
+                self.assertEqual(APP.styleSheet(), expected)
+                self.assertTrue(w.save_settings())
+                self.assertEqual(Config(w.config.home).data["theme"], value)
+                self.assertEqual(w.selected_collections(), ["COLLECT1"])
+        finally:
+            w.theme.setCurrentIndex(w.theme.findData("light"))
+
+    def prepare_categories(self):
+        w = self.window
+        for tag, count in (("A", 4), ("B", 3), ("C", 1)):
+            collection = "FOLDER0" + tag
+            self.service.state["collections"].append(
+                {"key": collection, "data": {"name": tag, "parentCollection": False}})
+            for n in range(count):
+                key = f"PAPER0{tag}{n}"
+                self.service.paper(key, f"{tag} paper {n}", collections=(collection,))
+                self.service.pdf(f"FILE00{tag}{n}", key, f"{tag}{n}.pdf")
+        w.show()
+        w.scan()
+        self.wait(lambda: w.tree.topLevelItem(0).childCount() == 4)
+        root = w.tree.topLevelItem(0)
+        nodes = {root.child(i).data(0, Qt.ItemDataRole.UserRole): root.child(i) for i in range(4)}
+        nodes["COLLECT1"].setCheckState(0, Qt.CheckState.Unchecked)
+        for key in ("FOLDER0A", "FOLDER0B"):
+            nodes[key].setCheckState(0, Qt.CheckState.Checked)
+        w.scan()
+        self.wait(lambda: len(w._rows) == 7)
+        return nodes
+
+    def click_category(self, item, x=50):
+        tree = self.window.tree
+        rect = tree.visualItemRect(item)
+        self.assertTrue(rect.isValid())
+        QTest.mouseClick(tree.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(rect.left() + x, rect.center().y()))
+        APP.processEvents()
+
+    def test_browse_category_without_changing_batch(self):
+        w = self.window
+        nodes = self.prepare_categories()
+        for tag, count in (("B", 3), ("A", 4), ("C", 1), ("B", 3)):
+            self.click_category(nodes["FOLDER0" + tag])
+            self.wait(lambda: len(w._rows) == count, seconds=3)
+            self.assertEqual({r["title"] for r in w._rows}, {f"{tag} paper {n}" for n in range(count)})
+            self.assertEqual(w.paper_model.rowCount(), count)
+            self.assertEqual(w.selected_collections(), ["FOLDER0A", "FOLDER0B"])
+        self.assertFalse(self.service.state["uploads"])
+
+    def test_checkbox_does_not_move_browser_and_batch_restores_union(self):
+        w = self.window
+        nodes = self.prepare_categories()
+        self.click_category(nodes["FOLDER0B"], 26)  # folder icon
+        self.assertEqual(len(w._rows), 3)
+        self.click_category(nodes["FOLDER0A"], 8)  # checkbox
+        self.assertEqual(w.selected_collections(), ["FOLDER0B"])
+        self.assertEqual(w.tree.currentItem(), nodes["FOLDER0B"])
+        self.click_category(nodes["FOLDER0A"], 8)
+        self.assertEqual(w.selected_collections(), ["FOLDER0A", "FOLDER0B"])
+        self.assertEqual(len(w._rows), 3)
+        w.header_clicked(0)
+        self.wait(lambda: all(w.store.selected(f"PAPER0B{n}") for n in range(3)))
+        self.assertFalse(any(w.store.selected(f"PAPER0A{n}") for n in range(4)))
+        QTest.mouseClick(w.batch_button, Qt.MouseButton.LeftButton)
+        self.wait(lambda: len(w._rows) == 7 and len(w.checked_rows()) == 3)
+        self.assertIsNone(w.tree.currentItem())
+        self.assertEqual({r["key"] for r in w.checked_rows()}, {f"PAPER0B{n}" for n in range(3)})
+
+    def test_unchecked_preview_is_read_only_and_newest_click_wins(self):
+        w = self.window
+        nodes = self.prepare_categories()
+        with mock.patch.object(w.engine, "command", wraps=w.engine.command) as command:
+            self.click_category(nodes["FOLDER0C"])
+            self.wait(lambda: len(w._rows) == 1)
+            self.assertEqual(w._rows[0]["title"], "C paper 0")
+            self.assertEqual(w.paper_model.rowCount(w.paper_model.index(0, 0)), 1)
+            w.header_clicked(0)
+            self.assertFalse(w.checked_rows())
+            self.assertFalse(w.store.selected("PAPER0C0"))
+            self.assertFalse(w.delete_action.isEnabled())
+            self.assertFalse(w.switch.isEnabled())
+            self.assertFalse(w.translate_btn.isEnabled())
+            self.assertFalse(w.summary_btn.isEnabled())
+            token = w._preview_token
+            self.click_category(nodes["FOLDER0B"])
+            self.assertEqual(len(w._rows), 3)
+            w.handle_event("preview", (token, time.time(), [], "late error"))
+            self.assertEqual(len(w._rows), 3)
+            self.assertTrue(w.delete_action.isEnabled())
+            self.assertTrue(w.switch.isEnabled())
+            command.assert_not_called()
+        self.assertEqual(w.config.data["collections"], ["FOLDER0A", "FOLDER0B"])
+        self.assertFalse(self.service.state["uploads"])
+
+    def test_browse_empty_library_and_unchecked_without_batch(self):
+        w = self.window
+        nodes = self.prepare_categories()
+        for key in ("FOLDER0A", "FOLDER0B"):
+            self.click_category(nodes[key], 8)
+        w.scan()
+        self.wait(lambda: not w._batch_scope)
+        self.click_category(nodes["FOLDER0A"])
+        self.wait(lambda: len(w._rows) == 4)
+        self.click_category(w.tree.topLevelItem(0))
+        self.wait(lambda: len(w._rows) == 14)
+        self.service.state["items"].pop("PAPER0C0")
+        self.click_category(nodes["FOLDER0C"])
+        self.wait(lambda: w.table.empty_title.text() == "这里还没有论文")
+        self.assertEqual(w.paper_model.rowCount(), 0)
+        self.assertFalse(w.selected_collections())
+        self.assertFalse(w.config.data["collections"])
+
+    def test_same_names_nested_and_shared_paper_refresh(self):
+        w = self.window
+        self.prepare_categories()
+        for c in self.service.state["collections"]:
+            if c["key"] in ("FOLDER0A", "FOLDER0B"):
+                c["data"]["name"] = "Same"
+            if c["key"] == "FOLDER0C":
+                c["data"]["parentCollection"] = "FOLDER0B"
+        self.service.state["items"]["PAPER0A0"]["data"]["collections"].append("FOLDER0B")
+        w.include_sub.setChecked(False)
+        w.scan()
+        self.wait(lambda: w._folder_nodes["FOLDER0B"].childCount() == 1 and
+                  any(len(p["collection_keys"]) == 2 for p in w._batch_rows))
+        self.click_category(w._folder_nodes["FOLDER0B"])
+        self.assertEqual({r["key"] for r in w._rows}, {"PAPER0A0", "PAPER0B0", "PAPER0B1", "PAPER0B2"})
+        w.include_sub.setChecked(True)
+        self.wait(lambda: len(w._rows) == 5)
+        w.paper_search.setText("C paper")
+        self.assertEqual(w.total_label.text(), "1 / 5")
+        w.paper_search.clear()
+        self.service.paper("PAPER0C1", "C paper 1", collections=("FOLDER0C",))
+        QTest.mouseClick(w.scan_button, Qt.MouseButton.LeftButton)
+        self.wait(lambda: len(w._rows) == 6)
+        self.assertFalse(w._prompt_pending)
+        QTest.mouseClick(w.batch_button, Qt.MouseButton.LeftButton)
+        self.assertEqual(len(w._rows), 9)
+        self.assertEqual(len({p["key"] for p in w._rows}), 9)
+
+    def test_browse_during_active_conversion_preserves_requested_batch(self):
+        w = self.window
+        nodes = self.prepare_categories()
+        w.engine.mineru_factory = self.service.engine.mineru_factory
+        w.engine.stable_seconds = 0
+        self.click_category(nodes["FOLDER0A"])
+        w.header_clicked(0)
+        self.wait(lambda: all(w.store.selected(f"PAPER0A{n}") for n in range(4)))
+        w.toggle_switch()
+        self.wait(lambda: w._watching)
+        self.click_category(nodes["FOLDER0B"])
+        self.assertEqual(len(w._rows), 3)
+        self.click_category(nodes["FOLDER0C"])
+        self.wait(lambda: len(w._rows) == 1)
+        self.assertTrue(w.switch.isEnabled())  # Pause remains available during read-only browsing.
+        self.wait(lambda: not w._watching, seconds=30)
+        self.assertEqual({k: v["stage"] for k, v in w.store.jobs().items()},
+                         {f"PAPER0A{n}": "done" for n in range(4)})
+        self.assertEqual([r["title"] for r in w._rows], ["C paper 0"])
+        self.assertEqual(w.selected_collections(), ["FOLDER0A", "FOLDER0B"])
+
+    def test_return_to_preview_shows_cached_rows_then_refreshes(self):
+        from threading import Event
+        from zotero_mineru.clients import ZoteroClient
+
+        w = self.window
+        nodes = self.prepare_categories()
+        self.click_category(nodes["FOLDER0C"])
+        self.wait(lambda: len(w._rows) == 1)
+        self.click_category(nodes["FOLDER0B"])
+        self.service.paper("PAPER0C1", "Updated", collections=("FOLDER0C",))
+        release = Event()
+        original = ZoteroClient.papers
+
+        def delayed(client, *args):
+            release.wait(timeout=3)
+            return original(client, *args)
+
+        with mock.patch.object(ZoteroClient, "papers", delayed):
+            try:
+                self.click_category(nodes["FOLDER0C"])
+                self.assertEqual([r["title"] for r in w._rows], ["C paper 0"])
+            finally:
+                release.set()
+            self.wait(lambda: len(w._rows) == 2)
+        self.assertEqual({r["title"] for r in w._rows}, {"C paper 0", "Updated"})
+        self.assertEqual(w.selected_collections(), ["FOLDER0A", "FOLDER0B"])
+
+    def test_virtual_selection_search_and_offscreen_rows(self):
+        w = self.window
+        sample = w._rows[self.row("LEGACY00")]
+        rows = [dict(sample, key=f"J{i:07}", title=f"Paper {i}", selected=False,
+                     search_text=f"paper {i}\nattachment-{i}.pdf") for i in range(10000)]
+        with mock.patch.object(w.engine, "command") as command, mock.patch.object(w, "_child_path") as resolve:
+            w.show()
+            w.populate_rows({"rows": rows})
+            APP.processEvents()
+            self.assertEqual(w.paper_model.rowCount(), 10000)
+            w.table.scrollToBottom()
+            APP.processEvents()
+            self.assertGreater(w.table.indexAt(QPoint(90, 20)).row(), 9950)
+            resolve.assert_not_called()
+            w.header_clicked(0)
+            self.assertEqual(len(w.checked_rows()), 10000)
+            self.assertEqual(len(command.call_args.args[1][0]), 10000)
+            w.paper_search.setText("attachment-9999.pdf")
+            self.assertEqual(w.paper_model.rowCount(), 1)
+            self.assertEqual(w.paper_model.index(0, 1).data(), "Paper 9999")
+            self.assertEqual(len(w.checked_rows()), 1)
+            w.header_clicked(0)
+            command.assert_called_with("choice", (["J0009999"], False))
+            w.paper_search.clear()
+            self.assertEqual(len(w.checked_rows()), 9999)
+            self.assertFalse(rows[-1]["selected"])
+            resolve.assert_not_called()
+
+    def test_lazy_attachment_path_and_real_checkbox_click(self):
+        from threading import get_ident
+        w = self.window
+        w.show()
+        APP.processEvents()
+        model = w.paper_model
+        root = model.index(self.row("LEGACY00"), 0)
+        child = model.index(0, 9, root)
+        self.assertEqual(child.parent(), root)
+        threads = []
+        with mock.patch.object(w, "_child_path", side_effect=lambda c: threads.append(get_ident()) or Path("demo.pdf")):
+            self.assertEqual(model.index(0, 1, root).data(), "0.pdf")
+            w.table.expand(root)
+            APP.processEvents()
+            self.assertFalse(threads)
+            child.data()
+            self.wait(lambda: child.data() == "demo.pdf")
+            self.assertEqual(len(threads), 1)
+            self.assertNotEqual(threads[0], get_ident())
+            w.table.collapse(root)
+        rect = w.table.visualRect(root)
+        QTest.mouseClick(w.table.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(rect.left()+11, rect.center().y()))
+        self.wait(lambda: w.store.selected("LEGACY00"))
+        self.assertEqual(w.checked_rows()[0]["key"], "LEGACY00")
+
+    def test_preview_first_titles_revision_cache_and_forced_scan(self):
+        from threading import Event
+        from zotero_mineru.clients import ZoteroClient
+        w = self.window
+        nodes = self.prepare_categories()
+        for i in range(110):
+            self.service.paper(f"BIG{i:05}", f"Large {i}", collections=("FOLDER0C",))
+        release = Event()
+        original = ZoteroClient.papers
+        requests = []
+
+        def read(client, keys, *args):
+            if keys == ["FOLDER0C"]:
+                requests.append(1)
+                release.wait(5)
+            return original(client, keys, *args)
+
+        with mock.patch.object(ZoteroClient, "papers", read):
+            try:
+                self.click_category(nodes["FOLDER0C"])
+                self.wait(lambda: len(w._rows) == 40)
+                self.assertFalse(w.switch.isEnabled())
+                self.assertFalse(w.checked_rows())
+                self.assertEqual(w.total_label.text(), "40+")
+            finally:
+                release.set()
+            self.wait(lambda: len(w._rows) == 111 and not w._preview_busy)
+            self.click_category(nodes["FOLDER0A"])
+            self.click_category(nodes["FOLDER0C"])
+            self.assertEqual(len(w._rows), 111)
+            self.wait(lambda: not w._preview_busy)
+            self.assertEqual(len(requests), 1)
+            original_first = w._rows[0]
+            self.service.state["items"].pop("BIG00045")
+            self.service.state["items"]["BIG00046"]["data"]["title"] = "Revised title"
+            self.service.state["revision"] += 1
+            w._refresh_preview()
+            self.wait(lambda: len(w._rows) == 110 and not w._preview_busy)
+            self.assertIs(w._rows[0], original_first)
+            self.assertTrue(any(p["title"] == "Revised title" for p in w._rows))
+            self.assertEqual(len(requests), 2)
+            self.service.state["items"].pop("BIG00047")
+            w.scan_button.click()
+            self.wait(lambda: len(w._rows) == 109 and not w._preview_busy)
+            self.assertEqual(len(requests), 3)
+        self.assertEqual(w.selected_collections(), ["FOLDER0A", "FOLDER0B"])
+        self.assertFalse(self.service.state["uploads"])
+
+    def test_rapid_switch_drops_real_delayed_result(self):
+        from threading import Event
+        from zotero_mineru.clients import ZoteroClient
+        w = self.window
+        nodes = self.prepare_categories()
+        entered, release = Event(), Event()
+        real = ZoteroClient.papers
+
+        def block(client, *args):
+            papers = real(client, *args)
+            entered.set()
+            release.wait(5)
+            return papers
+
+        with mock.patch.object(ZoteroClient, "papers", block):
+            try:
+                self.click_category(nodes["FOLDER0C"])
+                self.wait(entered.is_set)
+                for tag in "AB"*20:
+                    self.click_category(nodes["FOLDER0"+tag])
+                    self.assertTrue(all(p["title"].startswith(tag) for p in w._rows))
+            finally:
+                release.set()
+            self.wait(lambda: not w._preview_pool.activeThreadCount())
+        APP.processEvents()
+        self.assertEqual([p["title"] for p in w._rows], [f"B paper {i}" for i in range(3)])
+        self.assertFalse(w._preview_token)
+        self.assertFalse(self.service.state["uploads"])
+
+    def test_batch_choices_across_sql_pages(self):
+        store = self.window.store
+        keys = [f"K{i:07}" for i in range(10000)]
+        store.set_choices(keys, True)
+        store.set_choices(keys[1::2], False)
+        for i in (0, 399, 400, 9999):
+            store.set_value("pdf:" + keys[i], f"PDF{i}")
+        checked, sources = store.paper_choices(keys)
+        self.assertEqual(checked, set(keys[::2]))
+        self.assertEqual(sources, {keys[i]: f"PDF{i}" for i in (0, 399, 400, 9999)})
+
+    def test_visible_scan_button_refreshes_collection(self):
+        w = self.window
+        w.show()
+        APP.processEvents()
+        btn = w.scan_button
+        self.assertTrue(btn.isVisible())
+        self.assertEqual(btn.text(), "立即扫描")
+        self.assertFalse(btn.icon().isNull())
+        self.service.paper("SCAN0001", "New paper in selected collection")
+        self.service.pdf("SCANPDF1", "SCAN0001", "new.pdf")
+        with mock.patch.object(w, "scan", wraps=w.scan) as scan:
+            QTest.mouseClick(btn, Qt.MouseButton.LeftButton)
+            scan.assert_called_once_with(prompt=True)
+        self.wait(lambda: any(row["key"] == "SCAN0001" for row in w._rows))
+        self.assertFalse(w._watching)
+        self.assertFalse(self.service.state["uploads"])
+
     def test_wheel_never_steps_choices_or_numbers(self):
         w = self.window
         combos = w.findChildren(QComboBox)
@@ -245,7 +600,7 @@ class CheckboxTests(unittest.TestCase):
         w = self.window
         with mock.patch.object(w.engine, "command") as engine:
             for key in ("LEGACY00", "LEGACY02"):
-                w.table.topLevelItem(self.row(key)).setCheckState(0, Qt.CheckState.Checked)
+                w.paper_model.setData(w.paper_model.index(self.row(key), 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
             w.paper_search.setText("  leGaCy 0 ")
             self.assertEqual([r["key"] for r in w.checked_rows()], ["LEGACY00"])
             self.assertIn("已隐藏 1", w.selected_label.text())
@@ -270,7 +625,7 @@ class CheckboxTests(unittest.TestCase):
         w = self.window
         for r in w._rows:
             r.update(markdowns=[], status="未勾选")
-        w.table.setCurrentItem(w.table.topLevelItem(self.row("LEGACY02")).child(0))
+        w.table.setCurrentIndex(w.paper_model.index(0, 0, w.paper_model.index(self.row("LEGACY02"), 0)))
         w.paper_search.setText("legacy 1")
         self.assertEqual(w._current(), (None, None))
         with mock.patch.object(w, "smoke", False), mock.patch.object(w, "save_settings", return_value=True), \
@@ -325,9 +680,9 @@ class CheckboxTests(unittest.TestCase):
         self.service.state.update(protocol=5, bridge_version="2.3.1")
         w.engine.command("bridge-check")
         self.wait(lambda: "2.3.1" in w.updates.plugin.text())
-        self.assertIn("更新至 2.3.4", w.updates.plugin.text())
+        self.assertIn("更新至 2.3.5", w.updates.plugin.text())
         self.assertIn("建议更新", w.connection.text())
-        self.service.state.update(bridge_version="2.3.4")
+        self.service.state.update(bridge_version="2.3.5")
         w.engine.command("bridge-check")
         self.wait(lambda: "已匹配" in w.updates.plugin.text())
         self.assertNotIn("建议更新", w.connection.text())
@@ -408,20 +763,21 @@ class CheckboxTests(unittest.TestCase):
 
     def test_summaries_use_checkboxes_not_row_selection(self):
         table = self.window.table
-        done = table.topLevelItem(self.row("DONEMD01"))
+        model = table.model()
+        done = model.index(self.row("DONEMD01"), 0)
         self.assertFalse(done.flags() & Qt.ItemFlag.ItemIsUserCheckable, "nothing left to do: no checkbox")
         self.assertEqual(self.window._rows[self.row("DONEMD01")]["translation_status"], "已有双语")
-        untranslated = table.topLevelItem(self.row("NOTRANS1"))
+        untranslated = model.index(self.row("NOTRANS1"), 0)
         self.assertTrue(untranslated.flags() & Qt.ItemFlag.ItemIsUserCheckable, "can still be ticked for a bilingual PDF")
-        self.assertIn("生成双语 PDF", untranslated.toolTip(0))
-        self.assertTrue(table.topLevelItem(self.row("NOSUMMRY")).flags() & Qt.ItemFlag.ItemIsUserCheckable,
+        self.assertIn("生成双语 PDF", untranslated.data(Qt.ItemDataRole.ToolTipRole))
+        self.assertTrue(model.index(self.row("NOSUMMRY"), 0).flags() & Qt.ItemFlag.ItemIsUserCheckable,
                         "a paper with Markdown but no summary can be ticked for summarising")
-        self.assertTrue(all(table.topLevelItem(n).checkState(0) == Qt.CheckState.Unchecked
-                            for n in range(table.topLevelItemCount())))
+        self.assertTrue(all(model.index(n, 0).data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Unchecked
+                            for n in range(model.rowCount()) if model.index(n, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable))
         self.assertEqual(self.window._rows[self.row("LEGACY00")]["status"], "已有 Markdown", "a 1.x result is just Markdown")
-        table.topLevelItem(self.row("LEGACY00")).setCheckState(0, Qt.CheckState.Checked)
-        table.topLevelItem(self.row("LEGACY02")).setCheckState(0, Qt.CheckState.Checked)
-        table.setCurrentItem(table.topLevelItem(self.row("LEGACY01")))  # a highlighted row must not widen or narrow the action
+        for key in ("LEGACY00", "LEGACY02"):
+            model.setData(model.index(self.row(key), 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+        table.setCurrentIndex(model.index(self.row("LEGACY01"), 0))  # highlight does not change the action
         self.window.llm_key.setText("sk-test-key-123456")
         with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
                 mock.patch.object(self.window.summarizer, "command") as command:
@@ -444,12 +800,12 @@ class CheckboxTests(unittest.TestCase):
         self.window.summarizer.reading_steps = (1, 2, time.monotonic())  # the first of two model calls is done
         self.window.engine.command("publish")
         self.wait(lambda: self.window._rows[self.row("NOSUMMRY")]["summary_status"] == "排队中")
-        reading = self.window.table.topLevelItem(self.row("NOSUMMRY"))
-        waiting = self.window.table.topLevelItem(self.row("LEGACY00"))
-        self.assertTrue(reading.text(SUMMARY_COLUMN).startswith("阅读中 5"), reading.text(SUMMARY_COLUMN))
-        self.assertGreaterEqual(reading.data(SUMMARY_COLUMN, PROGRESS_ROLE), 50)
-        self.assertEqual(waiting.text(SUMMARY_COLUMN), "排队中", "papers still waiting say so instead of 排队/阅读中")
-        self.assertIsNone(waiting.data(SUMMARY_COLUMN, PROGRESS_ROLE))
+        reading = self.window.paper_model.index(self.row("NOSUMMRY"), SUMMARY_COLUMN)
+        waiting = self.window.paper_model.index(self.row("LEGACY00"), SUMMARY_COLUMN)
+        self.assertTrue(reading.data().startswith("阅读中 5"), reading.data())
+        self.assertGreaterEqual(reading.data(PROGRESS_ROLE), 50)
+        self.assertEqual(waiting.data(), "排队中", "queued papers have no reading progress")
+        self.assertIsNone(waiting.data(PROGRESS_ROLE))
         pixmap = QPixmap(200, 24)
         painter = QPainter(pixmap)
         option = QStyleOptionViewItem()
@@ -459,8 +815,8 @@ class CheckboxTests(unittest.TestCase):
         painter.end()
         self.window.summarizer.reading = ""  # finished: the bar goes away on the next tick
         self.window.refresh_progress()
-        self.assertEqual(reading.text(SUMMARY_COLUMN), "排队中")
-        self.assertIsNone(reading.data(SUMMARY_COLUMN, PROGRESS_ROLE))
+        self.assertEqual(reading.data(), "排队中")
+        self.assertIsNone(reading.data(PROGRESS_ROLE))
 
     def test_stop_summaries_confirms_then_cancels_at_once(self):
         self.window.summarizer.close()  # keep the worker from touching the jobs this test sets up
@@ -491,8 +847,8 @@ class CheckboxTests(unittest.TestCase):
     def test_bilingual_pdf_uses_ticked_papers_after_confirming(self):
         table = self.window.table
         for key in ("NOTRANS1", "DONEMD01"):  # DONEMD01 already has one: it cannot be ticked, so it is never sent
-            table.topLevelItem(self.row(key)).setCheckState(0, Qt.CheckState.Checked)
-        table.setCurrentItem(table.topLevelItem(self.row("NOSUMMRY")))  # the highlighted row must not matter
+            table.model().setData(table.model().index(self.row(key), 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
+        table.setCurrentIndex(table.model().index(self.row("NOSUMMRY"), 0))  # the highlighted row must not matter
         self.window.llm_key.setText("sk-test-key-123456")
         self.wait(lambda: self.window.engine.bridge_info.get("protocol"))
         with mock.patch("zotero_mineru.gui.engine_command", return_value=["engine.exe"]), \
@@ -634,7 +990,7 @@ class PaperTreeTests(unittest.TestCase):
                                                        note="<div><h1>AI 论文总结：Paper</h1></div>")
         self.window = Window(config, smoke=True)
         self.addCleanup(self.stop_window)
-        self.wait(lambda: self.window.table.topLevelItemCount() == 1)
+        self.wait(lambda: self.window.paper_model.rowCount() == 1)
 
     def stop_window(self):
         self.window.quit_app()
@@ -653,9 +1009,10 @@ class PaperTreeTests(unittest.TestCase):
         self.fail("timed out")
 
     def test_unrelated_note_with_similar_title_is_not_trashed(self):
-        top = self.window.table.topLevelItem(0)
-        top.setExpanded(True)
-        self.window.table.setCurrentItem(top.child(2))
+        model = self.window.paper_model
+        top = model.index(0, 0)
+        self.window.table.expand(top)
+        self.window.table.setCurrentIndex(model.index(2, 0, top))
 
         def answer(box):
             self.assertIsNone(box.checkBox())
@@ -687,12 +1044,13 @@ class PaperTreeTests(unittest.TestCase):
     def test_expand_shows_files_and_delete_syncs_to_zotero(self):
         self.window.store.enqueue_summary("PARENT01", "Paper")
         self.window.store.update_summary("PARENT01", stage="done", result_key="SUMKEY01", note_key="NOTEKEY1")
-        top = self.window.table.topLevelItem(0)
-        self.assertEqual(top.childCount(), 4)
-        labels = [top.child(n).text(2) for n in range(top.childCount())]
+        model = self.window.paper_model
+        top = model.index(0, 0)
+        self.assertEqual(model.rowCount(top), 4)
+        labels = [model.index(n, 2, top).data() for n in range(model.rowCount(top))]
         self.assertEqual(labels, ["PDF 原文", "Markdown 全文", "AI 总结卡片", "笔记"])
-        top.setExpanded(True)
-        self.window.table.setCurrentItem(top.child(2))  # the SUM_ card
+        self.window.table.expand(top)
+        self.window.table.setCurrentIndex(model.index(2, 0, top))  # the SUM_ card
 
         def answer(box):
             self.assertIsNotNone(box.checkBox(), "offers to delete the AI note too")
@@ -709,11 +1067,11 @@ class PaperTreeTests(unittest.TestCase):
         self.assertFalse(self.service.state["items"]["MDKEY001"]["data"].get("deleted"))
         self.assertIn("重新生成 AI 总结", question.call_args[0][1])
         self.assertEqual(self.window.store.summaries()["PARENT01"]["stage"], "queued", "re-summary queued")
-        self.wait(lambda: self.window.table.topLevelItem(0).childCount() == 2)
-        self.assertTrue(self.window.table.topLevelItem(0).isExpanded(), "expansion kept across refreshes")
+        self.wait(lambda: model.rowCount(model.index(0, 0)) == 2)
+        self.assertTrue(self.window.table.isExpanded(model.index(0, 0)), "expansion kept across refreshes")
 
     def test_delete_needs_a_child_selected(self):
-        self.window.table.setCurrentItem(self.window.table.topLevelItem(0))
+        self.window.table.setCurrentIndex(self.window.paper_model.index(0, 0))
         with mock.patch.object(QMessageBox, "information") as info:
             self.window.delete_selected()
         self.assertIn("展开", info.call_args[0][2])

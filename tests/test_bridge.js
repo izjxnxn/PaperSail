@@ -25,7 +25,7 @@ function attachment(key, parentID, filePath, type = "text/markdown") {
     return value;
 }
 function regular(key) {
-    const value = { id: nextID++, key, deleted: false, isRegularItem: () => true,
+    const value = { id: nextID++, key, deleted: false, isRegularItem: () => true, isAttachment: () => false,
         getAttachments: () => [...items.values()].filter(i => i.parentID === value.id).map(i => i.id) };
     items.set(value.id, value);
     return value;

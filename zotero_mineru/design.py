@@ -6,10 +6,10 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QByteArray, QBuffer, QDir, QIODevice, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QPalette
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTreeWidget,
+                               QStyle, QStyledItemDelegate, QStyleOptionViewItem, QTreeView,
                                QVBoxLayout, QWidget)
 
 NAME = "文舟 PaperSail"
@@ -120,7 +120,9 @@ def button(text, glyph, slot=None, role="", hint=""):
     btn = QPushButton(text)
     btn.setObjectName(role)
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    btn.setIcon(icon(glyph, "#ffffff" if role == "primary" else "#516775"))
+    color = {"primary": "#ffffff", "scan": "#00786e"}.get(role, "#516775")
+    btn.setProperty("glyph", glyph)
+    btn.setIcon(icon(glyph, color))
     btn.setIconSize(QSize(17, 17))
     if slot:
         btn.clicked.connect(slot)
@@ -154,7 +156,7 @@ class SettingsPage(QWidget):
         self.scroll.ensureWidgetVisible(widget, xmargin, ymargin)
 
 
-class PaperTable(QTreeWidget):
+class PaperTable(QTreeView):
     """Show a useful empty state in the table viewport, leaving the header available."""
     def __init__(self):
         super().__init__()
@@ -180,7 +182,7 @@ class PaperTable(QTreeWidget):
         if not count:
             title, hint = ("没有匹配的论文", "更换关键词或清除状态筛选。") if total else (
                 ("这里还没有论文", "检查 Zotero 连接或尝试其他分类。") if scoped else
-                ("选择一个文献分类", "在左侧勾选分类，即可查看论文与附件。"))
+                ("选择一个文献分类", "点分类名浏览论文，勾选方框可批量处理。"))
             self.empty_title.setText(title)
             self.empty_hint.setText(hint)
             self.empty.setGeometry(self.viewport().rect())
@@ -189,11 +191,11 @@ class PaperTable(QTreeWidget):
 class PaperDelegate(QStyledItemDelegate):
     """Use a two-line title and restrained status indicators without changing the model or its roles."""
     def sizeHint(self, option, index):
-        return QSize(super().sizeHint(option, index).width(), 38 if index.parent().isValid() else 60)
+        return QSize(option.rect.width(), 38 if index.internalId() else 60)
 
     def paint(self, painter, option, index):
         column = index.column()
-        if column not in (1, 6, 7, 8) or index.parent().isValid():
+        if column not in (1, 6, 7, 8) or index.internalId():
             return super().paint(painter, option, index)
         option = QStyleOptionViewItem(option)
         self.initStyleOption(option, index)
@@ -208,12 +210,11 @@ class PaperDelegate(QStyledItemDelegate):
         if column == 1:
             title = rect.adjusted(9, 6, -12, -29)
             meta = rect.adjusted(9, 30, -12, -6)
-            subtitle = "  ·  ".join(str(index.siblingAtColumn(c).data()) for c in (2, 3)
-                                    if index.siblingAtColumn(c).data())
+            subtitle = "  ·  ".join(filter(None, (index.siblingAtColumn(c).data() for c in (2, 3))))
             font.setPixelSize(14)
             font.setWeight(font.Weight.DemiBold)
             painter.setFont(font)
-            painter.setPen(QColor("#162f40"))
+            painter.setPen(QColor("#ecf5fa" if _dark else "#162f40"))
             if not subtitle:
                 title = rect.adjusted(9, 0, -12, 0)
             painter.drawText(title, Qt.AlignmentFlag.AlignVCenter, painter.fontMetrics().elidedText(
@@ -221,7 +222,7 @@ class PaperDelegate(QStyledItemDelegate):
             font.setPixelSize(12)
             font.setWeight(font.Weight.Normal)
             painter.setFont(font)
-            painter.setPen(QColor("#72838f"))
+            painter.setPen(QColor("#a1b5c2" if _dark else "#72838f"))
             painter.drawText(meta, Qt.AlignmentFlag.AlignVCenter, painter.fontMetrics().elidedText(
                 subtitle, Qt.TextElideMode.ElideRight, meta.width()))
         else:
@@ -234,7 +235,7 @@ class PaperDelegate(QStyledItemDelegate):
         font.setPixelSize(12)
         painter.setFont(font)
         if not text or text in ("—", "未总结", "未翻译", "未勾选", "暂无 PDF", "未加入本批"):
-            painter.setPen(QColor("#758692"))
+            painter.setPen(QColor("#a1b5c2" if _dark else "#758692"))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
             return
         if any(word in text for word in ("失败", "不可用", "移除")):
@@ -245,6 +246,8 @@ class PaperDelegate(QStyledItemDelegate):
             bg, fg = "#e2f6ee", "#097452"
         else:
             bg, fg = "#e8f1fc", "#225f9d"
+        if _dark:
+            bg, fg = DARK_STATUS[bg]
         width = min(rect.width() - 6, painter.fontMetrics().horizontalAdvance(text) + 20)
         pill = QRectF(rect.center().x() - width/2, rect.center().y() - 12, width, 25)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -281,6 +284,9 @@ QPushButton:pressed {background:#d7eeeb;}
 QPushButton:focus,QLineEdit:focus,QComboBox:focus,QSpinBox:focus {border-color:#11988e;}
 QPushButton#primary {background:#087d76;color:white;border-color:#087d76;padding:7px 16px;font-weight:600;}
 QPushButton#primary:hover {background:#076861;}
+QPushButton#scan {background:#eaf7f4;color:#006e65;border-color:#b8dfd9;padding:5px 7px;font-weight:600;}
+QPushButton#scan:hover,QPushButton#scan:focus {background:#dcf3ee;border-color:#11988e;}
+QPushButton#scan:pressed {background:#c9ebe5;}
 QPushButton#danger {background:#c84542;color:white;border-color:#c84542;}
 QPushButton#danger:hover {background:#a82c2b;}
 QPushButton#ghost,QPushButton#flat,QPushButton#navItem,QPushButton#sideItem {background:transparent;color:#4b616e;border:1px solid transparent;}
@@ -305,16 +311,16 @@ QSpinBox {padding-right:26px;}
 QComboBox QLineEdit,QSpinBox QLineEdit {padding:0;min-height:0;border:0;}
 QComboBox QAbstractItemView {selection-background-color:#e1f3f1;selection-color:#146a63;}
 QCheckBox {spacing:7px;}
-QCheckBox::indicator,QTreeWidget::indicator {width:14px;height:14px;border-radius:4px;border:1px solid #afc1c9;background:white;}
-QCheckBox::indicator:hover,QTreeWidget::indicator:hover {border:1px solid #007e70;}
-QCheckBox::indicator:checked,QTreeWidget::indicator:checked {image:url(papersail:checked.svg);background:#087d76;border-color:#087d76;}
+QCheckBox::indicator,QTreeView::indicator {width:14px;height:14px;border-radius:4px;border:1px solid #afc1c9;background:white;}
+QCheckBox::indicator:hover,QTreeView::indicator:hover {border:1px solid #007e70;}
+QCheckBox::indicator:checked,QTreeView::indicator:checked {image:url(papersail:checked.svg);background:#087d76;border-color:#087d76;}
 QCheckBox::indicator:disabled {background:#eef3f5;border-color:#dce4e7;}
-QTreeWidget {background:white;border:0;outline:0;alternate-background-color:#f9fbfc;selection-background-color:#e7f5f3;selection-color:#164742;}
-QTreeWidget::item {border:0;padding:4px 2px;min-height:27px;}
-QTreeWidget::item:hover {background:#f1f7f8;}
-QTreeWidget::item:selected {background:#e2f3f0;color:#00685e;}
-QTreeWidget#papers::item {border-bottom:1px solid #edf1f3;padding:0 2px;}
-QTreeWidget#folders::item {border-radius:6px;}
+QTreeView {background:white;border:0;outline:0;alternate-background-color:#f9fbfc;selection-background-color:#e7f5f3;selection-color:#164742;}
+QTreeView::item {border:0;padding:4px 2px;min-height:27px;}
+QTreeView::item:hover {background:#f1f7f8;}
+QTreeView::item:selected {background:#e2f3f0;color:#00685e;}
+QTreeView#papers::item {border-bottom:1px solid #edf1f3;padding:0 2px;}
+QTreeView#folders::item {border-radius:6px;}
 QHeaderView {background:#f5f8fa;}
 QHeaderView::section {background:#f5f8fa;border:0;border-bottom:1px solid #e8eef1;padding:9px;color:#596f7c;font-size:12px;font-weight:600;}
 QHeaderView::section:hover {background:#eaf1f4;}
@@ -337,3 +343,62 @@ QScrollBar::add-page,QScrollBar::sub-page {background:transparent;}
 QProgressBar {background:#dce9eb;border:0;border-radius:6px;text-align:center;}
 QProgressBar::chunk {background:#54c2b3;border-radius:6px;}
 """
+
+_dark = False
+DARK_STATUS = {"#fce9e7": ("#48272d", "#ffb4ae"), "#fff2de": ("#45351c", "#ffd48a"),
+               "#e2f6ee": ("#123d35", "#81e6ba"), "#e8f1fc": ("#1b3552", "#99ceff")}
+
+DARK = STYLE + """
+QWidget {color:#e2ebf1;selection-background-color:#116d68;selection-color:#ffffff;}
+QMainWindow,QWidget#workspace,QWidget#settingsPage,QScrollArea,QStatusBar {background:#0b1015;}
+QFrame#nav,QFrame#panel,QFrame#side,QGroupBox,QTextBrowser#help,QMenu {background:#131b23;border-color:#293945;}
+QLabel#brand,QLabel#section,QLabel#sideTitle,QLabel#emptyTitle,QGroupBox::title {color:#f2f7fa;}
+QLabel#wordmark,QLabel#muted,QLabel#monitor,QStatusBar {color:#a6bfca;}
+QLabel#count,QLabel#connection[ready="true"] {background:#123b33;color:#83ead0;}
+QLabel#connection {background:#24343f;color:#c1d5df;}
+QLabel#connection[alert="true"] {background:#48341f;color:#ffd590;}
+QLabel#divider,QMenu::separator {background:#344650;}
+QPushButton {background:#192530;color:#dce9ee;border-color:#354952;}
+QPushButton#ghost,QPushButton#flat,QPushButton#navItem,QPushButton#sideItem {color:#bfd0da;}
+QPushButton:hover,QPushButton#ghost:hover,QPushButton#flat:hover,QPushButton#navItem:hover,QPushButton#sideItem:hover,
+QSpinBox::up-button:hover,QSpinBox::down-button:hover {background:#233642;color:#b1f7e9;border-color:#46887e;}
+QPushButton:pressed,QPushButton#scan:pressed {background:#164440;}
+QPushButton#scan,QPushButton#navItem:checked,QPushButton#sideItem:checked,QPushButton#flat:checked,
+QTreeView::item:selected,QMenu::item:selected {background:#123d39;color:#83efdc;}
+QPushButton#scan {border-color:#265e56;}
+QPushButton#scan:hover,QPushButton#scan:focus {background:#1b5149;border-color:#46b8aa;}
+QPushButton:disabled {color:#82949e;background:#172028;border-color:#293945;}
+QLineEdit,QComboBox,QSpinBox,QTextEdit,QLineEdit#search,QLineEdit#search:focus,QTextEdit#logs
+ {background:#0e161d;color:#e1edf2;border-color:#344753;}
+QPushButton:focus,QLineEdit:focus,QComboBox:focus,QSpinBox:focus,QLineEdit#search:focus {border-color:#51ccba;}
+QComboBox QLineEdit,QSpinBox QLineEdit {background:transparent;}
+QComboBox QAbstractItemView {background:#18232c;selection-background-color:#194a42;selection-color:#b4f8e9;}
+QCheckBox::indicator,QTreeView::indicator {background:#111b21;border-color:#617985;}
+QCheckBox::indicator:checked,QTreeView::indicator:checked {background:#087d76;border-color:#38ae9f;}
+QCheckBox::indicator:disabled {background:#202b36;border-color:#374955;}
+QTreeView {background:#131b23;alternate-background-color:#16212b;selection-background-color:#123d39;selection-color:#83efdc;}
+QTreeView::item:hover,QHeaderView::section:hover {background:#20323e;}
+QTreeView#papers::item {border-bottom:1px solid #25323c;}
+QHeaderView,QHeaderView::section {background:#1a2631;color:#b9ccd6;border-color:#2b3b46;}
+QScrollBar::handle {background:#405561;} QScrollBar::handle:hover {background:#698898;}
+QProgressBar {background:#253945;} QToolTip {background:#324957;color:#f0f8fc;}
+"""
+
+
+def apply_theme(app, dark):
+    global _dark
+    if _dark == dark and app.property("paperSailTheme") == ("dark" if dark else "light"):
+        return
+    _dark = dark
+    app.setProperty("paperSailTheme", "dark" if dark else "light")
+    palette = app.style().standardPalette()
+    roles = QPalette.ColorRole
+    for role, night, day in (
+        (roles.Window, "#131b23", "#f3f6f8"), (roles.WindowText, "#e2ebf1", "#223947"),
+        (roles.Base, "#0e161d", "#ffffff"), (roles.Text, "#e2ebf1", "#223947"),
+        (roles.Button, "#192530", "#ffffff"), (roles.ButtonText, "#dce9ee", "#223947"),
+        (roles.Link, "#71decc", "#087d76"), (roles.Highlight, "#1c5750", "#147e79"),
+        (roles.PlaceholderText, "#8da3af", "#70828e")):
+        palette.setColor(role, QColor(night if dark else day))
+    app.setPalette(palette)
+    app.setStyleSheet(DARK if dark else STYLE)

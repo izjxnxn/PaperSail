@@ -195,8 +195,29 @@ class Store:
         return bool(row and row[0])
 
     def set_selected(self, key: str, enabled: bool) -> None:
+        self.set_choices([key], enabled)
+
+    def set_choices(self, keys, enabled: bool) -> None:
         with self.lock, self.db:
-            self.db.execute("INSERT OR REPLACE INTO selections VALUES (?,?)", (key, int(enabled)))
+            self.db.executemany("INSERT OR REPLACE INTO selections VALUES (?,?)",
+                                ((key, int(enabled)) for key in keys))
+
+    def paper_choices(self, keys):
+        """Fetch only the current scope, without a pair of SQL statements per paper."""
+        checked, sources = set(), {}
+        with self.lock:
+            for start in range(0, len(keys), 400):
+                group = keys[start:start+400]
+                places = ",".join("?" for _ in group)
+                checked.update(r[0] for r in self.db.execute(
+                    f"SELECT key FROM selections WHERE enabled AND key IN ({places})", group))
+                sources.update((name[4:], value) for name, value in self.db.execute(
+                    f"SELECT name,value FROM kv WHERE name IN ({places})", ["pdf:" + k for k in group]))
+        return checked, sources
+
+    def change_count(self):
+        with self.lock:
+            return self.db.total_changes
 
     def retry_failed(self, table: str, keys, *, approval=None) -> set[str]:
         if table not in ("jobs", "summaries", "translations"):

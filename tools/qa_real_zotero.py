@@ -65,6 +65,27 @@ async function createFixture() {
     const collection = new Zotero.Collection();
     collection.name = "MinerU 独立验收分类";
     await collection.saveTx();
+    if (Services.env.get("PAPERSAIL_CATALOG_BENCH") === "1") {
+        await Zotero.DB.executeTransaction(async () => {
+            for (let n = 0; n < 642; n++) {
+                const p = new Zotero.Item("journalArticle");
+                p.setField("title", "Isolated paper " + n);
+                if (n < 65) p.setCollections([collection.id]);
+                await p.save();
+                for (const name of ["fixture.pdf", "existing.md"]) {
+                    const child = new Zotero.Item("attachment");
+                    child.parentID = p.id;
+                    child.attachmentLinkMode = Zotero.Attachments.LINK_MODE_LINKED_FILE;
+                    child.attachmentContentType = name.endsWith("pdf") ? "application/pdf" : "text/markdown";
+                    child.attachmentPath = PathUtils.join(root, name);
+                    child.setField("title", name);
+                    await child.save();
+                }
+            }
+        });
+        await IOUtils.writeJSON(PathUtils.join(root, "fixture-ready.json"), {collection: collection.key});
+        return;
+    }
     const authors = [{ firstName: "Wei", lastName: "Liu", creatorType: "author" },
                      { firstName: "San", lastName: "Zhang", creatorType: "author" },
                      { firstName: "Si", lastName: "Li", creatorType: "author" }];
@@ -99,8 +120,13 @@ async function createFixture() {
             return [200, "application/json", JSON.stringify({ errors: Services.console.getMessageArray().slice(-30).map(m => m.message) })];
         }
     };
+    const options = {file: PathUtils.join(root, "fixture.pdf"), collections: [collection.id],
+        title: "Standalone PDF", contentType: "application/pdf"};
+    const solo = await Zotero.Attachments.importFromFile({...options});
+    const linked = await Zotero.Attachments.linkFromFile({...options, title: "Linked PDF"});
     await IOUtils.writeJSON(PathUtils.join(root, "fixture-ready.json"),
-        { collection: collection.key, first: first.key, pdf: pdf.key, second: second.key, third: third.key, legacy: legacy.key });
+        { collection: collection.key, first: first.key, pdf: pdf.key, second: second.key, third: third.key,
+          legacy: legacy.key, solo: solo.key, linked: linked.key });
 }
 function shutdown() { delete Zotero.Server.Endpoints["/mineru-qa/add-paper"]; }
 '''
@@ -188,7 +214,8 @@ def main():
                                    Path(os.environ.get("LOCALAPPDATA", "")) / "Zotero/zotero.exe"] if p.is_file()), None)
     if executable is None:
         raise RuntimeError("Zotero executable not found")
-    env = dict(os.environ, MINERU_ZOTERO_HOME=str(home))
+    env = dict(os.environ, MINERU_ZOTERO_HOME=str(home),
+               PAPERSAIL_CATALOG_BENCH="1" if "--catalog-benchmark" in sys.argv else "0")
     startup = subprocess.STARTUPINFO()
     startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     startup.wShowWindow = 0
@@ -205,6 +232,22 @@ def main():
         print("Real Zotero fixture ready:", ready, flush=True)
         bridge = client.bridge("status")
         assert bridge["protocol"] == 5, bridge
+        if "--catalog-benchmark" in sys.argv:
+            collections = client.collections()
+            for key in (ready["collection"], "__all__"):
+                def signature(ps):
+                    return {p["key"]: (p["title"], sorted(p["collection_keys"]),
+                                       sorted((c["key"],c["kind"],c["filename"]) for c in p["children"])) for p in ps}
+                before = time.perf_counter()
+                old = client.papers([key], False, collections)
+                start = time.perf_counter()
+                new = client.catalog({key}, collections)
+                stop = time.perf_counter()
+                assert len(old) >= (642 if key == "__all__" else 65)
+                assert signature(old) == signature(new)
+                print("Checked",len(old),"papers",sum(len(p["children"]) for p in new),
+                      "children. Standard vs catalog ms",round((start-before)*1000,2),round((stop-start)*1000,2),flush=True)
+            return
         names = client.bridge("names", keys=[ready["first"]])["names"]
         print("Zotero names:", names, flush=True)
         config.data["collections"] = [ready["collection"]]
@@ -228,6 +271,45 @@ def main():
         # Nothing converts until papers are ticked and the switch is turned on.
         time.sleep(2)
         assert state["batches"] == {}, "listing a collection must not convert anything"
+        if "--standalone" in sys.argv:
+            assert bridge.get("catalog") and bridge.get("standalone")
+            collections = client.collections()
+            scope = {ready["collection"]}
+            def check_lists():
+                compact = client.catalog(scope, collections)
+                actual = client.papers(list(scope), False, collections)
+                def signature(ps):
+                    return {p["key"]: (p["title"], sorted(p["collection_keys"]), sorted(c["key"] for c in p["children"]),
+                                       [m["key"] for m in p["markdowns"]], [f["key"] for f in p["pdfs"]]) for p in ps}
+                assert signature(compact) == signature(actual), (signature(compact), signature(actual))
+                assert set(signature(actual)) <= set(signature(client.catalog({"__all__"}, collections)))
+            check_lists()
+            for label, mode in (("solo","import"), ("linked","link")):
+                key = ready[label]
+                assert rows[key]["standalone"] and rows[key]["pdf_key"] == key
+                config.data["storage_mode"] = mode
+                engine.command("configure", (config.data, config.token))
+                store.set_selected(key, True)
+                engine.command("start", [key])
+                wait_until(lambda: (store.job(key) or {}).get("stage") in ("done","failed"), 50)
+                job = store.job(key)
+                assert job["stage"] == "done", job["error"]
+                out = client.item(job["result_key"])["data"]
+                assert not out.get("parentItem") and out["collections"] == list(scope)
+                assert out["linkMode"] == ("imported_file" if mode == "import" else "linked_file")
+                assert not client.item(key)["data"].get("parentItem")
+                assert "data:image/png;base64," in Path(job["markdown"]).read_text("utf-8")
+                (qa / "output").mkdir(exist_ok=True)
+                (qa / "output" / "duplicate.md").write_text("duplicate")
+                retry = client.bridge("attach", parent_key=key, source_key=key, mode="link",
+                                      file=str(qa / "output" / "duplicate.md"))
+                assert retry["skipped"] and retry["key"] == job["result_key"]
+                engine.command("scan")
+                wait_until(lambda: not engine.watching and not store.selected(key))
+                check_lists()
+                print("standalone", mode, "OK", flush=True)
+            assert len(state["batches"]) == 2
+            return
         store.set_selected(ready["first"], True)
         engine.command("start")
         wait_until(lambda: (store.job(ready["first"]) or {}).get("stage") == "done", 60)

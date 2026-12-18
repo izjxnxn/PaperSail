@@ -2,7 +2,7 @@
    creation, and moving a paper's own attachments/notes to the Zotero trash. */
 var MineruBridge = {
     PROTOCOL: 5,
-    VERSION: "2.3.4",
+    VERSION: "2.3.5",
     // Same pieces Zotero uses for PDF names ("作者 - 年份 - 标题"), joined as 作者_标题.
     NAME_TEMPLATE: '{{ firstCreator suffix="_" }}{{ title truncate="100" }}',
     revision: 0,
@@ -57,7 +57,11 @@ var MineruBridge = {
             const data = request.data || {};
             if (data.op === "status") {
                 return this.reply(200, { ok: true, protocol: this.PROTOCOL, version: this.VERSION, revision: this.revision,
+                    catalog: true, standalone: true,
                     boot: this.boot, data_directory: Zotero.DataDirectory.dir, zotero_version: Zotero.version });
+            }
+            if (data.op === "catalog") {
+                return this.reply(200, { ok: true, items: await this.catalog(data.keys) });
             }
             if (data.op === "names") {
                 if (!Array.isArray(data.keys) || data.keys.length > 500) throw new Error("请求条目数量无效。");
@@ -89,6 +93,62 @@ var MineruBridge = {
             Zotero.logError(error);
             return this.reply(400, { ok: false, error: String(error.message || error).slice(0, 400) });
         }
+    },
+
+    // Read only the fields shown by PaperSail. Do not hash files or serialize
+    // annotations, full notes, tags, or the library's other bibliographic fields.
+    async catalog(keys) {
+        if (!Array.isArray(keys) || keys.some(k => typeof k !== "string" || !/^[A-Z0-9]{8}$/.test(k))) {
+            throw new Error("分类标识无效。");
+        }
+        const lib = Zotero.Libraries.userLibraryID;
+        const roots = new Map();
+        if (keys.length) {
+            for (const key of keys) {
+                const c = await Zotero.Collections.getByLibraryAndKeyAsync(lib, key);
+                if (!c || c.deleted) throw new Error("分类不存在，请重新扫描。");
+                for (const i of c.getChildItems()) roots.set(i.key, i);
+            }
+        } else {
+            for (const i of await Zotero.Items.getAll(lib, true, false)) roots.set(i.key, i);
+        }
+        const result = [];
+        const add = (i, parentItem) => {
+            if (!i || i.deleted || i.libraryID !== lib) return;
+            const data = {itemType: Zotero.ItemTypes.getName(i.itemTypeID),
+                dateAdded: i.dateAdded.replace(" ", "T") + "Z", title: i.getField("title") || ""};
+            if (parentItem) data.parentItem = parentItem;
+            else data.collections = i.getCollections().map(id => Zotero.Collections.get(id).key);
+            if (i.isAttachment()) {
+                data.contentType = i.attachmentContentType;
+                data.linkMode = Zotero.Attachments.linkModeToName(i.attachmentLinkMode);
+                data.url = i.getField("url");
+                if (i.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL) {
+                    data.filename = i.attachmentFilename;
+                    data.path = i.getFilePath() || "";
+                }
+            } else if (i.isNote()) {
+                data.note = i.getNoteTitle();
+            } else {
+                data.date = i.getField("date");
+                data.url = i.getField("url");
+            }
+            result.push({key: i.key, data, meta: {creatorSummary: i.isRegularItem() ? i.getField("firstCreator") : ""}});
+        };
+        let lastYield = Date.now();
+        for (const i of roots.values()) {
+            if (i.deleted || i.parentID || (!i.isRegularItem() && !i.isAttachment())) continue;
+            add(i);
+            if (i.isRegularItem()) {
+                const ids = [...i.getAttachments(false), ...i.getNotes(false)];
+                if (ids.length) for (const child of await Zotero.Items.getAsync(ids)) add(child, i.key);
+            }
+            if (Date.now() - lastYield >= 12) {
+                await Zotero.Promise.delay(1);
+                lastYield = Date.now();
+            }
+        }
+        return result;
     },
 
     normalized(path) {
@@ -126,9 +186,12 @@ var MineruBridge = {
         const libraryID = Zotero.Libraries.userLibraryID;
         if (!Zotero.Libraries.get(libraryID).editable) throw new Error("当前文库不可写。");
         const parent = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, data.parent_key);
-        if (!parent || parent.deleted || !parent.isRegularItem()) throw new Error("论文条目不存在或已删除。");
+        const standalone = parent && parent.isAttachment() && !parent.parentID &&
+            parent.attachmentContentType === "application/pdf" && data.source_key === parent.key &&
+            kind === "markdown" && !data.replace_key && parent.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL;
+        if (!parent || parent.deleted || (!standalone && !parent.isRegularItem())) throw new Error("论文条目不存在或已删除。");
 
-        if (data.source_key) {
+        if (data.source_key && !standalone) {
             if (!/^[A-Z0-9]{8}$/.test(data.source_key)) throw new Error("原文标识无效。");
             const source = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, data.source_key);
             if (!source || source.deleted || source.parentID !== parent.id || !source.isAttachment()
@@ -154,9 +217,19 @@ var MineruBridge = {
         const prefix = file.leafName.slice(0, 3);
         const sameKind = item => (kind === "summary" ? this.isSummary(item)
             : pdf ? this.isTranslation(item, prefix) : this.isMarkdown(item));
-        for (const id of parent.getAttachments(false)) {
+        const marker = "[PaperSail:" + parent.key + "] ";
+        let candidates;
+        if (standalone) {
+            const s = new Zotero.Search();
+            s.libraryID = libraryID;
+            s.addCondition("itemType", "is", "attachment");
+            s.addCondition("title", "contains", marker.trim());
+            candidates = await s.search();
+        } else candidates = parent.getAttachments(false);
+        for (const id of candidates) {
             const existing = await Zotero.Items.getAsync(id);
             if (!existing || existing.deleted || !sameKind(existing)) continue;
+            if (standalone && (existing.parentID || !existing.getField("title").startsWith(marker))) continue;
             const path = await existing.getFilePathAsync();
             if (path && this.normalized(path).path.toLowerCase() === lower) {
                 return { key: existing.key, path, skipped: true, reason: "same_file" };
@@ -170,6 +243,12 @@ var MineruBridge = {
         const options = { file: file.path, parentItemID: parent.id, title: String(data.title || file.leafName).slice(0, 240),
             contentType: pdf ? "application/pdf" : "text/markdown" };
         if (!pdf) options.charset = "utf-8";
+        if (standalone) {
+            if (parent.parentID || parent.deleted) throw new Error("独立 PDF 已移动或删除。");
+            delete options.parentItemID;
+            options.collections = parent.getCollections();
+            options.title = marker + file.leafName;
+        }
         const item = data.mode === "link"
             ? await Zotero.Attachments.linkFromFile(options)
             : await Zotero.Attachments.importFromFile(options);

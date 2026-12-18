@@ -54,7 +54,7 @@ def _dpapi(data: bytes, decrypt: bool = False) -> bytes:
 
 
 DEFAULTS = {
-    "collections": [], "include_subcollections": True,
+    "collections": [], "include_subcollections": True, "theme": "system",
     "model": "vlm", "language": "ch", "ocr": False, "formula": True, "table": True,
     "interval": 60, "zotero_port": 23119,
     # import: 存入 Zotero 存储（随文库同步）；link: 文件集中保存在输出目录，Zotero 中为链接附件。

@@ -45,7 +45,6 @@ def main():
     from zotero_mineru.design import NAME, STYLE, app_icon
     from zotero_mineru.gui import Window
     app = QApplication(sys.argv[:1])
-    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     app.setApplicationName("ZoteroMinerU")
     app.setApplicationDisplayName(NAME)
     app.setWindowIcon(app_icon())
@@ -97,11 +96,13 @@ def main():
             target.parent.mkdir(parents=True, exist_ok=True)
             window.tabs.setCurrentIndex(0)
             expanded = 0
-            for n in range(window.table.topLevelItemCount()):  # show the Zotero-like dropdown in the screenshot
-                item = window.table.topLevelItem(n)
-                if item.childCount() >= 2 and expanded < 2:
-                    item.setExpanded(True)
+            for n in range(window.paper_model.rowCount()):
+                item = window.paper_model.index(n, 0)
+                if window.paper_model.rowCount(item) >= 2:
+                    window.table.expand(item)
                     expanded += 1
+                    if expanded == 2:
+                        break
             app.processEvents()
             window.grab().save(str(target))
             for index, suffix in ((1, "research"), (2, "settings"), (3, "help")):
@@ -119,7 +120,7 @@ def main():
                 "bridge_version": window.updates.info.get("version"),
                 "bridge_status": window.updates.plugin.text(),
                 "title": window.windowTitle(), "collection_roots": window.tree.topLevelItemCount(),
-                "pdf_rows": window.table.topLevelItemCount(), "connection": window.connection.text(),
+                "pdf_rows": window.paper_model.rowCount(), "connection": window.connection.text(),
                 "token_masked": window.token.echoMode().name, "worker_running": window.engine.is_alive(),
                 "packaged_executable": bool(getattr(sys, "frozen", False)),
                 "embedded_xpi": (Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "resources/mineru-zotero-bridge.xpi").is_file(),

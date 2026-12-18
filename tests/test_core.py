@@ -85,6 +85,11 @@ class FakeService(BaseHTTPRequestHandler):
         if url.path == "/api/users/0/collections":
             return self.send_json(state["collections"])
         items = state["items"]
+        if url.path.endswith("/items/top"):
+            key = parts[4] if parts[3] == "collections" else None
+            limit = int(parse_qs(url.query).get("limit", [len(items)])[0])
+            return self.send_json([v for v in items.values() if not v["data"].get("parentItem")
+                                   and (key is None or key in v["data"].get("collections", []))][:limit])
         if url.path.startswith("/api/users/0/collections/"):
             key = parts[4]
             top = {k for k, v in items.items() if key in v["data"].get("collections", [])}
@@ -504,6 +509,44 @@ class EngineFlowTests(unittest.TestCase):
         h.drain()
         self.assertEqual(len(h.state["batches"]), 2)
         self.assertEqual(h.rows()["PARENT01"]["status"], "已完成")
+
+    def test_standalone_pdf_old_bridge_local_result_and_no_duplicate(self):
+        h = self.harness()
+        key = "SOLOPDF1"
+        h.pdf(key, None, "independent.pdf")
+        h.state["items"][key]["data"].update(collections=["COLLECT1"])
+        h.engine.scan()
+        row = h.rows()[key]
+        self.assertTrue(row["standalone"])
+        self.assertEqual(row["title"], "independent.pdf")
+        self.assertEqual(row["pdf_key"], key)
+        self.assertFalse(row["children"])
+        self.assertFalse(row["original_pdf"])
+        h.select(key)
+        h.engine.handle("start", [key])
+        h.drain()
+        job = h.store.job(key)
+        self.assertEqual(job["stage"], "done", job["error"])
+        self.assertTrue(Path(job["markdown"]).is_file())
+        self.assertEqual(Path(job["markdown"]).parent, Path(h.settings["output_root"]))
+        h.engine.scan()
+        self.assertEqual(len(h.rows()[key]["markdowns"]), 1)
+        self.assertFalse(h.state["attach_requests"])
+        self.assertFalse(h.store.selected(key))
+        self.assertEqual(len(h.state["uploads"]), 1)
+
+    def test_standalone_moved_before_upload_is_rejected(self):
+        h = self.harness()
+        key = "SOLOPDF2"
+        h.pdf(key, None, "independent.pdf")
+        pdf = h.state["items"][key]["data"]
+        pdf.update(collections=["COLLECT1"])
+        h.select(key)
+        h.engine.handle("start", [key])
+        pdf["parentItem"] = "PARENT01"
+        h.drain()
+        self.assertFalse(h.state["uploads"])
+        self.assertEqual(h.store.job(key)["stage"], "failed")
 
     def test_long_pdf_split_and_merged(self):
         h = self.harness()

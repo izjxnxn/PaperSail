@@ -142,7 +142,8 @@ class ZoteroClient:
             raise ServiceError((result or {}).get("error", "桥接插件操作失败。"))
         return result
 
-    def scope_keys(self, selected: list[str], include_sub: bool, collections: list[dict]) -> set[str]:
+    @staticmethod
+    def scope_keys(selected: list[str], include_sub: bool, collections: list[dict]) -> set[str]:
         keys = set(selected)
         if include_sub:
             while True:
@@ -151,6 +152,29 @@ class ZoteroClient:
                     break
                 keys = expanded
         return keys
+
+    def first_titles(self, key: str, collections: list[dict]) -> list[dict]:
+        """Small, read-only first paint. Never supply partial rows to the job queue."""
+        if key != "__all__" and not KEY.fullmatch(key):
+            return []
+        prefix = "" if key == "__all__" else f"collections/{key}/"
+        items = self.rows(prefix + "items/top?limit=40")
+        return self._paper_rows({p["key"]: p for p in items[:40]}, collections)
+
+    def titles(self, keys, collections, cancelled):
+        """Top-level display data only. Never feed these incomplete rows to a scan."""
+        items = {}
+        for key in (["__all__"] if "__all__" in keys else sorted(keys)):
+            if cancelled.is_set():
+                return []
+            if key == "__all__" or KEY.fullmatch(key):
+                prefix = "" if key == "__all__" else f"collections/{key}/"
+                items.update((i["key"], i) for i in self.rows(prefix + "items/top"))
+        return self._paper_rows(items, collections)
+
+    def catalog(self, keys, collections):
+        result = self.bridge("catalog", keys=[] if "__all__" in keys else sorted(keys))
+        return self._paper_rows({i["key"]: i for i in result["items"]}, collections)
 
     def papers(self, selected: list[str], include_sub: bool, collections: list[dict]) -> list[dict]:
         """Regular items in the chosen collections, with their PDF and Markdown attachments."""
@@ -165,16 +189,26 @@ class ZoteroClient:
                 if KEY.fullmatch(key):
                     for item in self.rows(f"collections/{key}/items"):
                         items[item["key"]] = item
+        return self._paper_rows(items, collections)
+
+    @staticmethod
+    def _paper_rows(items, collections):
         names = {c["key"]: c["data"]["name"] for c in collections}
         papers: dict[str, dict] = {}
         for key, item in items.items():
             data = item["data"]
-            if data.get("deleted") or data.get("itemType") in SKIP_TYPES:
+            standalone = (data.get("itemType") == "attachment" and not data.get("parentItem")
+                          and data.get("contentType") == "application/pdf" and data.get("linkMode") != "linked_url")
+            if data.get("deleted") or (data.get("itemType") in SKIP_TYPES and not standalone):
                 continue
+            title = data.get("title") or ""
+            if standalone and title.strip().casefold() in ("", "pdf", "full text pdf", "全文 pdf"):
+                title = data.get("filename") or Path(data.get("path") or "").name or title
             papers[key] = {
-                "key": key, "title": data.get("title") or "（无标题）",
-                "creator": item.get("meta", {}).get("creatorSummary", ""),
+                "key": key, "title": title or "（无标题）", "standalone": standalone,
+                "creator": "独立 PDF" if standalone else item.get("meta", {}).get("creatorSummary", ""),
                 "date": data.get("date", ""), "date_added": data.get("dateAdded", ""),
+                "collection_keys": tuple(data.get("collections", [])),
                 "collections": "、".join(names.get(c, c) for c in data.get("collections", []) if c in names),
                 "url": data.get("url", ""), "pdfs": [], "markdowns": [], "summaries": [], "translations": [],
                 "children": [],
@@ -182,6 +216,15 @@ class ZoteroClient:
         for key, item in items.items():
             data = item["data"]
             parent = papers.get(data.get("parentItem", ""))
+            standalone = papers.get(key, {}).get("standalone")
+            sibling = False
+            if standalone:
+                parent = papers[key]
+            elif not data.get("parentItem") and data.get("itemType") == "attachment" and is_markdown_attachment(data):
+                ref = re.match(r"^\[PaperSail:([A-Z0-9]{8})\] ", data.get("title") or "")
+                if ref and papers.get(ref[1], {}).get("standalone"):
+                    parent = papers[ref[1]]
+                    sibling = True
             if not parent or data.get("deleted") or data.get("itemType") not in ("attachment", "note"):
                 continue
             if data.get("itemType") == "note":
@@ -211,7 +254,8 @@ class ZoteroClient:
                 kind = "snapshot"
             else:
                 kind = "other"
-            parent["children"].append({**entry, "kind": kind, "content_type": data.get("contentType", "")})
+            if not standalone and not sibling:
+                parent["children"].append({**entry, "kind": kind, "content_type": data.get("contentType", "")})
         order = {"pdf": 0, "translation": 1, "markdown": 2, "summary": 3, "note": 4, "snapshot": 5, "other": 6, "link": 7}
         for paper in papers.values():
             paper["children"].sort(key=lambda c: (order.get(c["kind"], 9), c.get("date_added", "")))

@@ -19,7 +19,7 @@ def run(packaged=False):
         service = Harness(root)
         try:
             service.state["protocol"] = 5
-            service.state["bridge_version"] = "2.3.4"
+            service.state["bridge_version"] = "2.3.5"
             service.paper("PARENT01", "模拟文献 · 断裂模型")
             service.pdf("PDFKEY01", "PARENT01", "test.pdf")
             config = Config(home)
@@ -37,7 +37,7 @@ def run(packaged=False):
                             "--test-port", str(service.server.server_port)], env=env, check=True, timeout=60, cwd=root)
             result = json.loads(image.with_suffix(".json").read_text(encoding="utf-8"))
             assert result["packaged_executable"] == packaged
-            assert result["bridge_version"] == "2.3.4" and "已匹配" in result["bridge_status"]
+            assert result["bridge_version"] == "2.3.5" and "已匹配" in result["bridge_status"]
             assert not packaged or result["embedded_xpi"]
             assert result["token_masked"] == "Password" and result["pdf_rows"] == 1
             assert not service.state["uploads"] and not service.state["attach_requests"]

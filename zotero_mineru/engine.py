@@ -75,6 +75,7 @@ class Engine(threading.Thread):
         self.watching = False
         self.bridge_info: dict = {}
         self.papers: list[dict] = []
+        self.paper_scope = frozenset()
         # When the last scan started reading Zotero: cards and PDFs attached after that are not in self.papers yet.
         self.scanned_at = 0.0
         self.collections: list[dict] = []
@@ -190,11 +191,10 @@ class Engine(threading.Thread):
             keys, enabled = data
             if enabled and self.watching and self.requested is not None:
                 self.requested.update(keys)
-            for key in keys:
-                self.store.set_selected(key, enabled)
-                if not enabled:
-                    self.allowed.discard(key)
-                    self.manual.discard(key)
+            self.store.set_choices(keys, enabled)
+            if not enabled:
+                self.allowed.difference_update(keys)
+                self.manual.difference_update(keys)
             self.scan(enqueue=self.watching)
         elif action == "retry":
             table, requested = data
@@ -273,26 +273,29 @@ class Engine(threading.Thread):
             self.emit("collections", self.collections)
             selected, include_sub = self.settings["collections"], self.settings["include_subcollections"]
             fetched = time.time()
+            # Use the standard full API for task reconciliation. The compact catalog is display-only.
             papers = self.zotero.papers(selected, include_sub, self.collections)
             names = self._names([p["key"] for p in papers]) if bridge and papers else {}
             keys = [p["key"] for p in papers]
             jobs = self.store.statuses("jobs", keys)
             previous = self.store.statuses("summaries", keys)
+            checked, sources = self.store.paper_choices(keys)
             index_changed = False
             allowed = set()
             for paper in papers:
                 if self.stopping.is_set():
                     return
                 key = paper["key"]
-                preferred = self.store.get_value("pdf:" + key)
+                preferred = sources.get(key)
                 pdf = choose_pdf(paper if not preferred else
                                  {"pdfs": [p for p in paper["pdfs"] if p["key"] == preferred]})
                 paper.update(pdf_key=pdf["key"] if pdf else "", pdf_name=pdf["filename"] if pdf else "",
-                             pdf_href=pdf["href"] if pdf else "", selected=self.store.selected(key),
+                             pdf_href=pdf["href"] if pdf else "", selected=key in checked,
                              status="", detail="")
                 base = names.get(key) or fallback_base(paper["creator"], paper["title"], paper["pdf_name"])
                 paper["md_name"] = markdown_filename(base)
                 job = jobs.get(key)
+                self._local_result(paper, job)
                 if job:
                     self.store.refresh(paper)
                 card = previous.get(key)
@@ -342,6 +345,7 @@ class Engine(threading.Thread):
             if enqueue:
                 self.batch |= allowed
             self.papers, self.scanned_at = papers, fetched
+            self.paper_scope = frozenset(ZoteroClient.scope_keys(selected, include_sub, self.collections))
             self.publish(scanned=True)
         finally:
             self.emit("busy", "")
@@ -393,17 +397,42 @@ class Engine(threading.Thread):
         return True
 
     def publish(self, scanned: bool = False):
-        keys = [p["key"] for p in self.papers]
+        # The scope must describe these rows even after a new configuration has arrived.
+        self.emit("rows", {"rows": self._display_rows(self.papers, self.scanned_at), "scope": self.paper_scope,
+                           "watching": self.watching, "scanned": scanned})
+
+    @staticmethod
+    def _local_result(paper, job):
+        if (paper.get("standalone") and not paper["markdowns"] and job and job["stage"] == "done"
+                and not job["result_key"] and job["markdown"]):
+            path = Path(job["markdown"])
+            if path.is_file():
+                paper["markdowns"] = [{"key": "", "filename": path.name, "path": str(path)}]
+
+    def preview_rows(self, papers, fetched):
+        """Read-only display for a collection outside the batch. Never reconcile jobs or enqueue work."""
+        for paper in papers:
+            pdf = choose_pdf(paper)
+            paper.update(preview=True, selected=False, pdf_key=pdf["key"] if pdf else "",
+                         pdf_name=pdf["filename"] if pdf else "", md_name="—",
+                         status="已有 Markdown" if paper["markdowns"] else "未勾选" if pdf else "暂无 PDF",
+                         detail="仅浏览。勾选左侧分类后可选择论文。")
+        return self._display_rows(papers, fetched)
+
+    def _display_rows(self, papers, fetched):
+        keys = [p["key"] for p in papers]
         jobs = self.store.statuses("jobs", keys)
         summaries = self.store.statuses("summaries", keys)
         translations = self.store.statuses("translations", keys)
         rows = []
-        for paper in self.papers:
+        for paper in papers:
             row = dict(paper)
+            if paper.get("standalone"):
+                self._local_result(row, jobs.get(paper["key"]))
             row["md_display"] = "、".join(m["filename"] or m["title"] for m in paper["markdowns"]) or paper["md_name"]
             summary = summaries.get(paper["key"])
             row["summaries"] = paper.get("summaries") or self._attached_since_scan(
-                summary, (summary or {}).get("summary_path"))
+                summary, (summary or {}).get("summary_path"), fetched)
             row["failed_tasks"] = {kind: j["resume_stage"] for kind, j in
                                    (("jobs", jobs.get(paper["key"])), ("summaries", summary),
                                     ("translations", translations.get(paper["key"]))) if j and j["stage"] == "failed"}
@@ -420,7 +449,7 @@ class Engine(threading.Thread):
             row["original_pdf"] = any(not any(TRANSLATION.search(pdf.get(field) or "") for field in ("filename", "title"))
                                       for pdf in paper["pdfs"])
             row["translations"] = paper.get("translations") or self._attached_since_scan(
-                translation, (translation or {}).get("file"))
+                translation, (translation or {}).get("file"), fetched)
             if row["translations"]:
                 warnings = (translation or {}).get("warnings") or []
                 row.update(translation_status="已有双语" + ("（需检查）" if warnings else ""),
@@ -442,25 +471,34 @@ class Engine(threading.Thread):
                     row.update(status="已完成" if present else "已完成（MD 附件已移除）",
                                detail=job["progress"] if present else "如需重新生成，勾选后打开“开始转换”开关",
                                markdown=job["markdown"])
-                elif not paper["selected"]:
+                elif not paper["selected"] and not paper.get("preview"):
                     row.update(status="未勾选", detail="已取消勾选，任务暂停")
                 elif stage in STATES:
                     row.update(status=STATES[stage], detail=job["error"] or job["progress"])
                     if stage in ACTIVE and not (self.watching or paper["key"] in self.manual):
                         row["detail"] = (row["detail"] + " · " if row["detail"] else "") + "打开“开始转换”开关后继续"
+            if paper.get("standalone"):
+                row.update(original_pdf=False, summary_status="—", translation_status="—",
+                           summary_detail="独立 PDF 仅支持格式转换", translation_detail="独立 PDF 仅支持格式转换")
+                if not job:
+                    row["detail"] = "独立 PDF · " + ("结果保存为同分类的独立 Markdown" if self.bridge_info.get("standalone")
+                                                  else "当前插件下，Markdown 仅保存到输出目录")
             if "summaries" in row["failed_tasks"]:
                 row.update(summary_status="失败，待重试", summary_detail=summary["error"])
             if "translations" in row["failed_tasks"]:
                 row.update(translation_status="失败，待重试", translation_detail=translation["error"])
+            row["search_text"] = "\n".join([row.get(field) or "" for field in
+                ("title", "creator", "collections", "pdf_name", "md_display")] +
+                [c.get("filename") or "" for c in row.get("children", ())]).casefold()
             rows.append(row)
-        # "scanned" marks rows that come straight from a Zotero scan (the GUI may then offer to convert new papers).
-        self.emit("rows", {"rows": rows, "watching": self.watching, "scanned": scanned})
+        return rows
 
-    def _attached_since_scan(self, job: dict | None, path: str | None) -> list[dict]:
+    @staticmethod
+    def _attached_since_scan(job: dict | None, path: str | None, fetched: float) -> list[dict]:
         """A card or PDF the summary/translation worker attached after the last scan read Zotero.
 
         Without this the finished paper looked as if its file had been deleted ("未总结") until the next scan."""
-        if not job or job["stage"] != "done" or not path or job["updated"] < self.scanned_at:
+        if not job or job["stage"] != "done" or not path or job["updated"] < fetched:
             return []
         return [{"key": job["result_key"], "filename": Path(path).name, "path": path}]
 
@@ -550,7 +588,11 @@ class Engine(threading.Thread):
                 error.resume_stage = "queued"
             raise
         data = item.get("data", {})
-        if (data.get("deleted") or data.get("parentItem") != job["key"] or data.get("contentType") != "application/pdf"
+        standalone = job["key"] == job["pdf_key"]
+        wrong_source = (bool(data.get("parentItem")) or item.get("key") != job["key"]
+                        or data.get("itemType") != "attachment" or data.get("linkMode") == "linked_url"
+                        if standalone else data.get("parentItem") != job["key"])
+        if (data.get("deleted") or wrong_source or data.get("contentType") != "application/pdf"
                 or any(TRANSLATION.search(data.get(field) or "") for field in ("filename", "title"))):
             raise ServiceError("原 PDF 已删除或移到其他条目，重试时将重新选择 PDF。", resume_stage="queued")
         path = self.zotero.file_path(job["pdf_key"], item.get("links", {}).get("enclosure", {}).get("href", ""))
@@ -564,7 +606,8 @@ class Engine(threading.Thread):
     def advance(self, job: dict):
         stage, key = job["stage"], job["key"]
         if stage == "queued":
-            children = [c for c in self.zotero.children(key) if not c["data"].get("deleted")]
+            children = ([self.zotero.item(key)] if key == job["pdf_key"] else
+                        [c for c in self.zotero.children(key) if not c["data"].get("deleted")])
             attachments = [c for c in children if c["data"].get("itemType") == "attachment"]
             if any(is_markdown_attachment(c["data"]) for c in attachments):
                 self.store.remove(key)
@@ -691,8 +734,13 @@ class Engine(threading.Thread):
                 return
             self._pdf_path(job)
             mode = job["attach_mode"] or ("import" if markdown.is_relative_to(self.work_dir) else "link")
-            result = self.zotero.bridge("attach", parent_key=key, source_key=job["pdf_key"], file=str(markdown),
-                                        mode=mode, title=markdown.stem)
+            if key == job["pdf_key"] and not self.zotero.bridge("status").get("standalone"):
+                final = (publish_file(Path(self.settings["output_root"]), markdown.name, key, source=markdown)
+                         if mode == "import" else markdown)
+                result = {"path": str(final), "key": ""}
+            else:
+                result = self.zotero.bridge("attach", parent_key=key, source_key=job["pdf_key"], file=str(markdown),
+                                            mode=mode, title=markdown.stem)
             if not result.get("path"):
                 raise ServiceError("附件位置尚未确认，保留本地结果，请核对后再试。")
             final = Path(result["path"])
@@ -716,9 +764,12 @@ class Engine(threading.Thread):
         if stage == "export":
             final = Path(job["markdown"])
             mode = job["attach_mode"]
-            progress = "已添加到 Zotero：" + final.name
+            local_only = key == job["pdf_key"] and not job["result_key"]
+            progress = ("独立 PDF 已保存到输出目录：" if local_only else "已添加到 Zotero：") + final.name
             exported = ""
-            if mode == "import" and self.settings["export_copy"]:
+            if local_only:
+                exported = str(final)
+            elif mode == "import" and self.settings["export_copy"]:
                 exported = str(publish_file(Path(self.settings["output_root"]), final.name, key, source=final))
                 progress += "（副本已保存到输出目录）"
             self._advance_to(job, "done", exported=exported, progress=progress)
@@ -735,7 +786,7 @@ class Engine(threading.Thread):
                                                "path": str(final), "href": final.as_uri(), "link_mode": mode})
             self.manual.discard(key)
             self.log("转换完成：" + job["title"] + " → " + final.name)
-            if self.settings.get("summary_auto"):
+            if self.settings.get("summary_auto") and key != job["pdf_key"]:
                 from .summarizer import request_meta
                 if self.store.enqueue_summary(key, job["title"], again=True, meta=request_meta(self.settings, auto=True)):
                     self.emit("summaries", None)

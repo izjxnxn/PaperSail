@@ -29,7 +29,7 @@ class TestRelease(unittest.TestCase):
         self.meta = dict(tag_name="v2.9.0", assets=[
             dict(name=n, size=4, digest="sha256:"+self.sha) for n in
             (self.name, "PaperSail-2.9.0-Portable-x64.zip", u.PLUGIN, "updates.json")])
-        self.plugin = dict(version="2.3.4", update_hash="sha256:"+self.sha,
+        self.plugin = dict(version="2.3.5", update_hash="sha256:"+self.sha,
                            update_link=u.PROJECT+"/releases/download/v2.9.0/"+u.PLUGIN)
 
     def release(self):
@@ -51,7 +51,7 @@ class TestRelease(unittest.TestCase):
     def test_three_assets(self):
         release = self.release()
         self.assertEqual(release.setup.sha,self.sha)
-        self.assertEqual(release.plugin.version,"2.3.4")
+        self.assertEqual(release.plugin.version,"2.3.5")
         self.assertTrue(release.portable.url.endswith("Portable-x64.zip"))
         self.assertTrue(release.setup.url.startswith(u.PROJECT + "/releases/download/v2.9.0/"))
 
@@ -60,7 +60,7 @@ class TestRelease(unittest.TestCase):
         self.plugin["update_link"] = self.plugin["update_link"].replace("2.9.0", u.__version__)
         release = self.release()
         self.assertIsNone(release.setup)
-        self.assertEqual(release.plugin.version,"2.3.4")
+        self.assertEqual(release.plugin.version,"2.3.5")
 
     def test_unsupported_and_older(self):
         for k in ("draft","prerelease"):
@@ -129,8 +129,8 @@ class TestRelease(unittest.TestCase):
                     u.verify(target,asset)
 
     def test_bridge_version_independent_of_protocol(self):
-        for v,p,want in (("2.3.1",5,True),("2.3.2",5,True),("2.3.3",5,True),("2.3.4",5,False),("2.3.4",4,True),
-                         ("2.4.0",5,False),("unknown",5,False)):
+        for v,p,want in (("2.3.1",5,True),("2.3.2",5,True),("2.3.3",5,True),("2.3.5",5,False),("2.3.5",4,True),
+                         ("2.3.4",5,True),("2.4.0",5,False),("unknown",5,False)):
             self.assertEqual(u.bridge_state({"version":v,"protocol":p})[1],want)
 
 

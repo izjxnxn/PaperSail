@@ -5,11 +5,13 @@ import re
 import shutil
 import sys
 import threading
+import time
+from collections import OrderedDict
 import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
@@ -21,10 +23,12 @@ from PySide6.QtWidgets import (
 
 from . import __version__, updates
 from .update_ui import UpdateBox
-from .clients import file_url_to_path
+from .clients import ServiceError, ZoteroClient, file_url_to_path
 from .config import BRIDGE_TRANSLATION_PROTOCOL, Config
 from .engine import Engine
-from .design import NAME, STYLE, PaperDelegate, PaperTable, SettingsPage, app_icon, button, icon, label, panel, search_box
+from .paper_model import (CHILD_ROLE, HEADERS, PAPER_ROLE, PROGRESS_ROLE, SUMMARY_COLUMN,
+                          PaperModel, translation_percent)
+from .design import NAME, STYLE, PaperDelegate, PaperTable, SettingsPage, app_icon, apply_theme, button, icon, label, panel, search_box
 from .llm import PROVIDERS
 from .markdown import page_count
 from .researcher import INDEX_MD, RESEARCH_DIR, Researcher, research_model
@@ -58,7 +62,7 @@ HELP = """
 <li>打开 Zotero，在 <b>编辑 → 设置 → 高级</b> 中勾选“允许此计算机上的其他应用程序与 Zotero 通信”。</li>
 <li>在 <b>设置 → 关于与更新</b> 核对桥接插件版本。旧插件按提示从文件安装新版 XPI，安装后点“重新检测”。同版本无需重复安装。</li>
 <li>填写 MinerU API Token，点击“保存设置”，再点“检查 API 连接”。</li>
-<li>回到 <b>文献与任务</b>，在左侧勾选分类（可包含子分类），右侧会列出其中的论文。<b>此时不会转换任何论文。</b></li>
+<li>回到 <b>文献与任务</b>，点分类名称即可浏览该类论文。勾选左侧方框可选择多个分类，点<b>查看已勾选</b>可合并查看这些分类的论文。浏览不会改变勾选或启动转换。</li>
 <li>在右侧列表前面的方框中勾选要转换的论文（点表头“全选”可全选/全不选当前显示的论文）。</li>
 <li>点击 <b>开始转换</b> 并确认，开始上传本次勾选的 PDF。点击<b>暂停转换</b>可暂停本批任务。</li>
 <li>搜索可匹配标题、作者、分类及文件名。全选及新建批量任务仅作用于当前可见论文，筛选不会暂停已开始的任务。</li>
@@ -128,16 +132,6 @@ AI 助手可以先查索引、再读总结卡片、最后只读真正相关论�
 
 PLUGIN_FOR_TRANSLATION = ("翻译本身不需要插件，会照常进行；生成的双语 PDF 在插件更新后自动加入论文条目（不会重新翻译）。"
                           "安装方法：在 Zotero 的“工具 → 插件”中，点右上角齿轮 →“从文件安装插件…”，选择本软件提供的 XPI。")
-PAPER_ROLE = Qt.ItemDataRole.UserRole
-CHILD_ROLE = Qt.ItemDataRole.UserRole + 1
-PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 2  # 0–100 while a summary or translation is running
-SUMMARY_COLUMN, TRANSLATION_COLUMN = 6, 7
-CHILD_KINDS = {  # like Zotero's item tree: what each child of a paper is
-    "pdf": ("📄", "PDF 原文"), "translation": ("📑", "译文/双语 PDF"), "markdown": ("📝", "Markdown 全文"),
-    "summary": ("⭐", "AI 总结卡片"),
-    "note": ("🗒", "笔记"), "snapshot": ("🌐", "网页快照"), "other": ("📎", "其他附件"), "link": ("🔗", "网页链接"),
-}
-
 STATUS_FILTERS = [
     ("全部论文", None),
     ("已勾选 / 进行中", ("已勾选", "排队中", "上传 PDF", "云端解析", "下载结果", "生成 Markdown", "添加到 Zotero", "等待 PDF")),
@@ -146,15 +140,6 @@ STATUS_FILTERS = [
     ("失败 / 不可用", ("失败", "不可用")),
     ("未勾选 / 暂无 PDF", ("未勾选", "暂无 PDF")),
 ]
-
-
-def translation_percent(status: str) -> int | None:
-    """The bar for the 双语 PDF column: “翻译中 37%” → 37; “翻译中” alone (engine starting) shows a sliver."""
-    match = re.match(r"翻译中(?: (\d+)%)?", status)
-    return (int(match[1]) if match[1] else 2) if match else None
-
-
-
 
 
 class Window(QMainWindow):
@@ -166,7 +151,7 @@ class Window(QMainWindow):
         self._engine_installer = None
         self._engine_install_cancel = threading.Event()
         self._tree_populating = False
-        self._rows_populating = False
+        self._checked_folders = None
         self._watching = False
         self._resume_sent = False
         # Offer to convert unconverted papers after the next scan the user caused (start-up, choosing a collection,
@@ -174,6 +159,20 @@ class Window(QMainWindow):
         self._prompt_pending = True
         self._expanded: set[str] = set()
         self._rows: list[dict] = []
+        self._row_flags = None
+        self._batch_rows: list[dict] = []
+        self._batch_views = OrderedDict()  # References to the current scan, invalidated together on publish.
+        self._batch_scope = frozenset()
+        self._browse_key = None  # None shows the combined checked collections.
+        self._preview_token = None
+        self._preview_busy = False
+        self._preview_cache = OrderedDict()  # Recent read-only lists, in memory for this window only.
+        self._library_titles = None
+        self._preview_pool = QThreadPool(self)
+        self._preview_pool.setMaxThreadCount(2)
+        self._preview_watch = QTimer(self)
+        self._preview_watch.setInterval(5000)
+        self._preview_watch.timeout.connect(self._refresh_preview)
         self._collection_signature = None
         self._collections: list[dict] = []
         self._research_signature = None
@@ -299,8 +298,7 @@ class Window(QMainWindow):
                           lambda _, i=n: view.scrollToAnchor(f"s{i}"), "sideItem")
             toc.addWidget(jump)
         toc.addStretch()
-        view.document().setDefaultStyleSheet("h2 {color:#143a42;font-size:23px} h3 {color:#08776e;margin-top:24px;font-size:17px} li,p {line-height:165%;margin-bottom:5px}")
-        view.setHtml(markup)
+        self.help_view, self.help_markup = view, markup
         row.setSpacing(16)
         row.addWidget(side)
         row.addWidget(view, 1)
@@ -317,7 +315,8 @@ class Window(QMainWindow):
         head = QHBoxLayout()
         head.addWidget(label("文献分类", "sideTitle"))
         head.addStretch()
-        self.scan_button = button("", "refresh", lambda: self.scan(prompt=True), "flat", "立即扫描")
+        self.scan_button = button("立即扫描", "refresh", lambda: self.scan(prompt=True), "scan")
+        self.scan_button.setToolTip("刷新当前浏览的分类和已勾选的分类")
         head.addWidget(self.scan_button)
         ll.addLayout(head)
         self.filter = search_box("搜索分类", self.filter_tree)
@@ -326,15 +325,22 @@ class Window(QMainWindow):
         self.tree.setObjectName("folders")
         self.tree.setHeaderHidden(True)
         self.tree.setIndentation(14)
-        self.tree.itemChanged.connect(self.tree_changed)
+        self.tree.itemChanged.connect(self.selection_changed)
+        # Qt consumes presses on the checkbox, but emits itemClicked for both checkbox and label.
+        self.tree.itemPressed.connect(self.browse_collection)
+        self.tree.itemActivated.connect(self.browse_collection)
         ll.addWidget(self.tree, 1)
+        self.batch_button = button("查看已勾选", "books", self.show_batch,
+                                   hint="合并查看所有已勾选分类的论文")
+        ll.addWidget(self.batch_button)
         self.include_sub = QCheckBox("包含子分类")
         self.include_sub.toggled.connect(self.selection_changed)
         ll.addWidget(self.include_sub)
         splitter.addWidget(left)
         right, rl = panel("panel", (19, 17, 19, 8))
         toolbar = QHBoxLayout()
-        toolbar.addWidget(label("文献列表", "section"))
+        self.list_title = label("文献列表", "section")
+        toolbar.addWidget(self.list_title)
         self.total_label = label("0", "count")
         self.total_label.setFixedHeight(23)
         toolbar.addWidget(self.total_label)
@@ -353,7 +359,7 @@ class Window(QMainWindow):
         actions.addSeparator()
         actions.addAction(icon("file"), "打开 Markdown", self.open_markdown)
         actions.addAction(icon("export"), "在 Zotero 中显示", self.show_in_zotero)
-        actions.addAction(icon("trash", "#b4453b"), "删除选中项…", self.delete_selected)
+        self.delete_action = actions.addAction(icon("trash", "#b4453b"), "删除选中项…", self.delete_selected)
         self.more.setMenu(actions)
         for widget in (self.summary_btn, self.translate_btn, self.switch, self.more):
             toolbar.addWidget(widget)
@@ -379,13 +385,12 @@ class Window(QMainWindow):
         rl.addLayout(options)
         self.table = PaperTable()
         self.table.setObjectName("papers")
-        self.table.setColumnCount(10)
-        self.table.setHeaderLabels(["全选", "论文标题", "作者", "所属分类", "PDF", "Markdown 文件", "AI 总结", "双语 PDF",
-                                    "转换状态", "进度与说明"])
+        self.paper_model = PaperModel(self)
+        self.table.setModel(self.paper_model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setUniformRowHeights(False)
+        self.table.setUniformRowHeights(True)
         self.table.setIndentation(17)
         self.table.setExpandsOnDoubleClick(False)
         header = self.table.header()
@@ -396,14 +401,12 @@ class Window(QMainWindow):
         header.moveSection(8, 6)
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self.header_clicked)
-        self.table.headerItem().setToolTip(0, "点击“全选”勾选/取消当前显示的全部论文；点论文左侧箭头展开其中的 PDF、Markdown、总结和笔记")
         for index, width in enumerate((62, 250, 100, 110, 165, 165, 112, 113, 140, 220)):
             if index != 1:
                 self.table.setColumnWidth(index, width)
-                self.table.headerItem().setTextAlignment(index, Qt.AlignmentFlag.AlignCenter)
         columns = QMenu(self.column_button)
         for col in (2, 3, 4, 5, 6, 7, 8, 9):
-            action = columns.addAction(self.table.headerItem().text(col))
+            action = columns.addAction(HEADERS[col])
             action.setCheckable(True)
             action.setChecked(col in (6, 7, 8))
             self.table.setColumnHidden(col, not action.isChecked())
@@ -416,10 +419,10 @@ class Window(QMainWindow):
         self.progress_timer.setInterval(1000)
         self.progress_timer.timeout.connect(self.refresh_progress)
         self.progress_timer.start()
-        self.table.itemChanged.connect(self.paper_changed)
-        self.table.itemDoubleClicked.connect(self.item_double_clicked)
-        self.table.itemExpanded.connect(lambda item: self._expanded.add(item.data(0, PAPER_ROLE)))
-        self.table.itemCollapsed.connect(lambda item: self._expanded.discard(item.data(0, PAPER_ROLE)))
+        self.paper_model.choice.connect(self.paper_changed)
+        self.table.doubleClicked.connect(self.item_double_clicked)
+        self.table.expanded.connect(self._paper_expanded)
+        self.table.collapsed.connect(self._paper_collapsed)
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.item_menu)
         rl.addWidget(self.table, 1)
@@ -711,6 +714,13 @@ class Window(QMainWindow):
         side, toc = panel("side", (14, 18, 14, 16))
         side.setFixedWidth(218)
         toc.addWidget(label("偏好设置", "section"))
+        self.theme = ChoiceBox()
+        self.theme.setAccessibleName("界面主题")
+        self.theme.setToolTip("界面主题 · 选择后立即预览，点击保存设置后记住选择")
+        for title, mode in (("跟随系统", "system"), ("亮色 Light", "light"), ("暗夜黑色 Dark", "dark")):
+            self.theme.addItem(title, mode)
+        toc.addWidget(label("界面主题"))
+        toc.addWidget(self.theme)
         groups = [cloud, saving, ai, translate, local, self.updates]
         self.settings_links = []
         for group, name, glyph in zip(groups, ("云端解析", "文件保存", "AI 论文总结", "双语翻译", "Zotero 连接", "关于与更新"),
@@ -1074,7 +1084,7 @@ class Window(QMainWindow):
     def generate_summaries(self):
         busy = ("排队中", "等待中", "等待重试", "待更新插件", "添加到 Zotero")
         rows = [r for r in self.checked_rows()
-                if r["markdowns"] and not r.get("summaries") and r.get("summary_status") not in busy
+                if r["markdowns"] and not r.get("standalone") and not r.get("summaries") and r.get("summary_status") not in busy
                 and "summaries" not in r.get("failed_tasks", {})]
         if not rows:
             QMessageBox.information(self, "生成 AI 总结", "请先在列表前面的方框中勾选已有 Markdown、还没有 AI 总结的论文。")
@@ -1133,13 +1143,43 @@ class Window(QMainWindow):
         return next((value for button, value in choices if box.clickedButton() == button), "")
 
     def _link(self, title, url):
-        label = QLabel(f'<a style="color:#087d76" href="{url}">{title}</a>')
+        label = QLabel(f'<a href="{url}">{title}</a>')
+        label.setProperty("linkMarkup", label.text())
         label.setOpenExternalLinks(True)
         return label
+
+    def _theme_changed(self, scheme=None):
+        app = QApplication.instance()
+        mode = self.theme.currentData()
+        if scheme is None:
+            scheme = app.styleHints().colorScheme()
+        dark = mode == "dark" or (mode == "system" and scheme == Qt.ColorScheme.Dark)
+        apply_theme(app, dark)
+        main, accent = ("#eaf6ff", "#73dfc9") if dark else ("#143a42", "#08776e")
+        view = self.help_view
+        pos = view.verticalScrollBar().value()
+        view.document().setDefaultStyleSheet(
+            f"h2 {{color:{main};font-size:23px}} h3 {{color:{accent};margin-top:24px;font-size:17px}}"
+            "li,p {line-height:165%;margin-bottom:5px}")
+        view.setHtml(self.help_markup)
+        view.verticalScrollBar().setValue(pos)
+        for link in self.findChildren(QLabel):
+            markup = link.property("linkMarkup")
+            if markup:
+                link.setText(markup.replace("<a ", f'<a style="color:{accent}" '))
+        for btn in self.findChildren(QPushButton):
+            glyph = btn.property("glyph")
+            if glyph and btn.objectName() not in ("primary", "danger"):
+                btn.setIcon(icon(glyph, accent if btn.objectName() == "scan" else "#a6bfca" if dark else "#516775"))
+        self.table.viewport().update()
 
     def _load_settings(self):
         self._tree_populating = True
         d = self.config.data
+        self.theme.setCurrentIndex(max(0, self.theme.findData(d["theme"])))
+        self.theme.currentIndexChanged.connect(lambda _: self._theme_changed())
+        QApplication.instance().styleHints().colorSchemeChanged.connect(self._theme_changed)
+        self._theme_changed()
         self.token.setText(self.config.token)
         self.output.setText(d["output_root"])
         self.include_sub.setChecked(d["include_subcollections"])
@@ -1196,6 +1236,8 @@ class Window(QMainWindow):
 
     # ------------------------------------------------------------------ actions
     def selected_collections(self):
+        if self._checked_folders is not None:
+            return list(self._checked_folders)
         selected = []
 
         def walk(item):
@@ -1205,6 +1247,7 @@ class Window(QMainWindow):
                 walk(item.child(n))
         for n in range(self.tree.topLevelItemCount()):
             walk(self.tree.topLevelItem(n))
+        self._checked_folders = tuple(selected)
         return selected
 
     def conversion_settings(self):
@@ -1237,6 +1280,7 @@ class Window(QMainWindow):
                 "translate_keep_refs": self.translate_refs.currentData() == "keep",
                 "translate_auto_terms": self.translate_terms.isChecked(), "translate_mono": self.translate_mono.isChecked()})
             self.config.data.update({
+                "theme": self.theme.currentData(),
                 "check_updates": self.updates.auto.isChecked(), "download_updates": self.updates.fetch.isChecked(),
                 "check_engine_updates": self.updates.engine_auto.isChecked(),
                 "auto_install_engine": self.updates.engine_apply.isChecked(),
@@ -1277,19 +1321,176 @@ class Window(QMainWindow):
             return False
 
     def selection_changed(self, *_):
+        self._checked_folders = None
         if not self._tree_populating and hasattr(self, "engine"):
-            self.summary.setText("范围已调整，正在重新读取…")
-            self._prompt_pending = True
+            self._prompt_pending = self._browse_key is None
             self.selection_timer.start()
+            self._show_collection()
 
-    def tree_changed(self, *_):
-        self.selection_changed()
+    def browse_collection(self, item, *_):
+        if QApplication.mouseButtons() & Qt.MouseButton.RightButton:
+            return
+        self._prompt_pending = False
+        key = item.data(0, Qt.ItemDataRole.UserRole)
+        retry = self._browse_key == key and not self._preview_busy
+        self._browse_key = key
+        self._show_collection(refresh=retry)
+
+    def show_batch(self):
+        self._browse_key = None
+        self.tree.setCurrentItem(None)
+        self._show_collection()
+        if self.selection_timer.isActive():
+            self.scan()
+
+    def _show_collection(self, *, scanned=False, refresh=False):
+        """Project the latest scan onto the active category, independent of batch checkboxes."""
+        selected = self.selected_collections()
+        self.batch_button.setText(f"查看已勾选（{len(selected)}）")
+        include = self.include_sub.isChecked()
+        batch = ZoteroClient.scope_keys(selected, include, self._collections)
+        key = self._browse_key
+        title = self._folder_nodes[key].data(0, Qt.ItemDataRole.AccessibleTextRole) if key else "文献列表"
+        self.list_title.setText(self.list_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 176))
+        self.list_title.setToolTip(title)
+        keys = ZoteroClient.scope_keys([key], include, self._collections) if key else batch
+        scanned_scope = "__all__" in self._batch_scope or keys <= self._batch_scope
+        in_batch = "__all__" in batch or keys <= batch
+        if key and not (scanned_scope and in_batch):
+            scope = (key, frozenset(keys), self.config.data["zotero_port"])
+            if refresh or not self._preview_token or self._preview_token[0] != scope:
+                self._read_preview(scope, force=refresh)
+            return
+
+        self._stop_preview()
+        if not scanned_scope:
+            self._loading_collection()
+            return
+        view_key = frozenset(keys)
+        if view_key not in self._batch_views:
+            rows = self._batch_rows
+            if keys != self._batch_scope and "__all__" not in keys:
+                rows = [r for r in rows if not keys.isdisjoint(r["collection_keys"])]
+            self._batch_views[view_key] = (rows, self._counts(rows), self.paper_model.column_flags(rows))
+            if len(self._batch_views) > 8:
+                self._batch_views.popitem(last=False)
+        rows, summary, flags = self._batch_views[view_key]
+        self._batch_views.move_to_end(view_key)
+        self.populate_rows({"rows": rows, "summary": summary, "flags": flags,
+                            "scanned": scanned and key is None and batch == self._batch_scope})
+
+    def _loading_collection(self):
+        self.populate_rows({"rows": []})
+        self.table.empty_title.setText("正在读取论文…")
+        self.table.empty_hint.setText("")
+
+    def _refresh_preview(self):
+        if self._preview_token and not self._preview_busy and self.isVisible() and self.table.isVisible():
+            self._read_preview(self._preview_token[0], background=True)
+
+    def _stop_preview(self):
+        self._preview_watch.stop()
+        if self._preview_token:
+            self._preview_token[1].set()
+        self._preview_pool.clear()
+        self._preview_token = None
+        self._preview_busy = False
+
+    def _read_preview(self, scope, *, force=False, background=False):
+        self._stop_preview()
+        cancel = threading.Event()
+        token = self._preview_token = (scope, cancel)
+        self._preview_busy = True
+        cached, previous, summary = self._preview_cache.get(scope, (None, None, None))
+        if cached is not None:
+            self._preview_cache.move_to_end(scope)
+            if not background:
+                self.populate_rows({"rows": cached, "summary": summary})
+                self.selected_label.setText("仅浏览 · 刷新中")
+        else:
+            self._loading_collection()
+        key, keys, port = scope
+        if cached is None and self._library_titles and not force:
+            source, titles = self._library_titles
+            if source == port and key != "__all__":
+                subset = [p for p in titles if not keys.isdisjoint(p["collection_keys"])]
+                if subset:
+                    self.handle_event("preview_titles", (token, subset, True))
+        include, collections = self.include_sub.isChecked(), self._collections
+        counts = {c["key"]: c.get("meta", {}).get("numItems") for c in collections}
+        large = key == "__all__" or sum(counts.get(k) or 0 for k in keys) >= 12 or len(cached or ()) >= 12
+        unknown = counts.get(key) is None
+        engine = self.engine
+        pairing = self.config.pairing["token"]
+        emit = self.events.event.emit
+
+        def read():
+            fetched = time.time()
+            try:
+                client = ZoteroClient(port, pairing)
+                with client.session:
+                    marker = None
+                    first = []
+                    if cached is None and (large or unknown):
+                        first = client.first_titles(key, collections)
+                        if (large or len(first) == 40) and first and not cancel.is_set():
+                            emit("preview_titles", (token, first))
+                    status = {}
+                    if large or len(first) == 40 or previous:
+                        if cancel.is_set():
+                            return
+                        try:
+                            status = client.bridge("status")
+                        except ServiceError:
+                            status = {}
+                        if status.get("boot") and "revision" in status:
+                            marker = (status["boot"], status["revision"], engine.store.change_count())
+                        if not force and marker is not None and previous == marker:
+                            emit("preview", (token, marker, cached, ""))
+                            return
+                    if cancel.is_set():
+                        return
+                    if status.get("catalog"):
+                        papers = client.catalog(keys, collections)
+                    else:
+                        # Old bridges serialize all file metadata in one slow API call.
+                        # Show every title first; a quick second click cancels before
+                        # the expensive request reaches Zotero's single event loop.
+                        if large and cached is None and (len(first) == 40 or len(keys) > 1 or
+                                                         key == "__all__" or (counts.get(key) or 0) > 40):
+                            titles = client.titles(keys, collections, cancel)
+                            if titles and not cancel.is_set():
+                                first = titles
+                                emit("preview_titles", (token, titles, True))
+                        if large and cancel.wait(.15):
+                            return
+                        papers = client.papers([key], include, collections)
+                    if cancel.is_set():
+                        return
+                    if (first or cached) and papers:
+                        order = {p["key"]: i for i, p in enumerate(first or cached)}
+                        papers.sort(key=lambda p: order.get(p["key"], len(order)))
+                    rows = engine.preview_rows(papers, fetched)
+                    if cached:
+                        old = {p["key"]: p for p in cached}
+                        rows = [old[p["key"]] if p == old.get(p["key"]) else p for p in rows]
+            except Exception as error:
+                if not cancel.is_set():
+                    emit("preview", (token, None, [], str(error)))
+            else:
+                if not cancel.is_set():
+                    emit("preview", (token, marker, rows, ""))
+
+        self._preview_pool.start(read)
 
     def scan(self, *_, prompt=False):
-        if prompt:
+        self.selection_timer.stop()
+        if prompt and self._browse_key is None:
             self._prompt_pending = True
         if self.save_settings():
             self.engine.command("scan")
+            if prompt and self._preview_token:
+                self._show_collection(refresh=True)
 
     def _toggle_column(self, column, visible):
         self.table.setColumnHidden(column, not visible)
@@ -1303,10 +1504,10 @@ class Window(QMainWindow):
 
     def offer_conversion(self):
         """After the user returns to a collection, ask whether to convert papers that still have no Markdown."""
-        if self._watching or self.smoke or not self.config.token:
+        if self._browse_key is not None or self._watching or self.smoke or not self.config.token:
             return
-        papers = [r for item, r in zip(self._paper_items(), self._rows) if not item.isHidden()
-                  and r["pdf_key"] and not r["markdowns"] and r["status"] in ("未勾选", "已勾选")]
+        papers = [r for r in self.paper_model.rows if r["pdf_key"] and not r["markdowns"]
+                  and r["status"] in ("未勾选", "已勾选")]
         if not papers:
             return
         names = "\n".join(f"· {r['title'][:60]}  {r['pdf_name']}" for r in papers[:8])
@@ -1387,20 +1588,13 @@ class Window(QMainWindow):
             self.settings_message.setText("正在检查 MinerU 接口…")
             self.engine.command("probe")
 
-    def _paper_items(self) -> list[QTreeWidgetItem]:
-        return [self.table.topLevelItem(n) for n in range(self.table.topLevelItemCount())]
-
     def _current(self) -> tuple[dict | None, dict | None]:
         """(paper, child) of the selected line; child is None when a paper itself is selected."""
-        items = self.table.selectedItems()
-        if not items:
+        index = self.table.currentIndex()
+        if not index.isValid() or not self.table.selectionModel().isSelected(index):
             return None, None
-        item = items[0]
-        top = item.parent() or item
-        if top.isHidden():
-            return None, None
-        key = top.data(0, PAPER_ROLE)
-        return next((r for r in self._rows if r["key"] == key), None), item.data(0, CHILD_ROLE)
+        parent = index.parent()
+        return self.paper_model.rows[parent.row() if parent.isValid() else index.row()], index.data(CHILD_ROLE)
 
     def selected_rows(self) -> list[dict]:
         paper, _ = self._current()
@@ -1418,32 +1612,33 @@ class Window(QMainWindow):
         else:  # notes and missing files: show them in Zotero
             QDesktopServices.openUrl(QUrl("zotero://select/library/items/" + child["key"]))
 
-    def item_double_clicked(self, item, _column):
-        child = item.data(0, CHILD_ROLE)
+    def item_double_clicked(self, index):
+        child = index.data(CHILD_ROLE)
         if child:
             self.open_child(child)
         else:
             self.open_markdown()
 
     def item_menu(self, position):
-        item = self.table.itemAt(position)
-        if item is None:
+        item = self.table.indexAt(position).siblingAtColumn(0)
+        if not item.isValid():
             return
-        self.table.setCurrentItem(item)
-        child = item.data(0, CHILD_ROLE)
+        self.table.setCurrentIndex(item)
+        child = item.data(CHILD_ROLE)
         menu = QMenu(self)
         if child:
             menu.addAction("打开", lambda: self.open_child(child))
-            if child["kind"] == "pdf":
-                key = item.parent().data(0, PAPER_ROLE)
+            if child["kind"] == "pdf" and not self._preview_token:
+                key = item.parent().data(PAPER_ROLE)
                 menu.addAction("指定为转换原文", lambda: self.engine.command("source", (key, child["key"])))
             menu.addAction("在 Zotero 中显示", lambda: QDesktopServices.openUrl(
                 QUrl("zotero://select/library/items/" + child["key"])))
-            menu.addSeparator()
-            menu.addAction("删除（移入 Zotero 回收站）…", self.delete_selected)
+            if not self._preview_token:
+                menu.addSeparator()
+                menu.addAction("删除（移入 Zotero 回收站）…", self.delete_selected)
         else:
-            menu.addAction("收起" if item.isExpanded() else "展开 PDF / Markdown / 总结 / 笔记",
-                           lambda: item.setExpanded(not item.isExpanded()))
+            menu.addAction("收起" if self.table.isExpanded(item) else "展开 PDF / Markdown / 总结 / 笔记",
+                           lambda: self.table.setExpanded(item, not self.table.isExpanded(item)))
             menu.addAction("打开 Markdown", self.open_markdown)
             menu.addAction("在 Zotero 中显示", self.show_in_zotero)
         menu.exec(self.table.viewport().mapToGlobal(position))
@@ -1809,12 +2004,17 @@ class Window(QMainWindow):
         if signature == self._collection_signature:
             return
         self._collection_signature = signature
+        self._library_titles = None
+        self._preview_cache.clear()
+        self._stop_preview()
         selected = set(self.selected_collections() if self.tree.topLevelItemCount() else self.config.data["collections"])
         self._tree_populating = True
         self.tree.clear()
+        self._checked_folders = None
         root = QTreeWidgetItem(self.tree, ["我的文库"])
+        root.setData(0, Qt.ItemDataRole.AccessibleTextRole, "我的文库")
         root.setIcon(0, icon("books", "#087d76"))
-        root.setToolTip(0, "勾选后列出文库全部条目")
+        root.setToolTip(0, "点名称浏览整个文库，勾选方框将整个文库加入批量范围")
         root.setData(0, Qt.ItemDataRole.UserRole, "__all__")
         root.setCheckState(0, Qt.CheckState.Checked if "__all__" in selected else Qt.CheckState.Unchecked)
         nodes = {}
@@ -1822,8 +2022,9 @@ class Window(QMainWindow):
             count = collection.get("meta", {}).get("numItems")
             label = collection["data"]["name"] + (f"  ({count})" if count else "")
             item = QTreeWidgetItem([label])
+            item.setData(0, Qt.ItemDataRole.AccessibleTextRole, collection["data"]["name"])
             item.setIcon(0, icon("folder", "#658295"))
-            item.setToolTip(0, label)
+            item.setToolTip(0, label + "\n点名称浏览，勾选方框加入批量范围")
             item.setData(0, Qt.ItemDataRole.UserRole, collection["key"])
             item.setCheckState(0, Qt.CheckState.Checked if collection["key"] in selected else Qt.CheckState.Unchecked)
             nodes[collection["key"]] = item
@@ -1831,7 +2032,14 @@ class Window(QMainWindow):
             parent = nodes.get(collection["data"].get("parentCollection"), root)
             parent.addChild(nodes[collection["key"]])
         root.setExpanded(True)
-        for key in selected:
+        nodes["__all__"] = root
+        self._folder_nodes = nodes
+        if self._browse_key not in nodes:
+            self._browse_key = None
+        if self._browse_key:
+            self.tree.setCurrentItem(nodes[self._browse_key])
+        self.batch_button.setText(f"查看已勾选（{len(self.selected_collections())}）")
+        for key in selected | {self._browse_key}:
             node = nodes.get(key)
             while node is not None:
                 node.setExpanded(True)
@@ -1853,7 +2061,7 @@ class Window(QMainWindow):
 
     @staticmethod
     def _checkable(paper: dict) -> bool:
-        return bool(Window._actions(paper))
+        return not paper.get("preview") and bool(Window._actions(paper))
 
     @staticmethod
     def _actions(paper: dict) -> list[str]:
@@ -1861,184 +2069,118 @@ class Window(QMainWindow):
         actions = ["点“重试失败”恢复指定任务"] if paper.get("failed_tasks") else []
         if not paper["markdowns"] and paper["pdf_key"]:
             actions.append("打开“开始转换”开关时转换")
-        if paper["markdowns"] and not paper.get("summaries"):
+        if paper["markdowns"] and not paper.get("standalone") and not paper.get("summaries"):
             actions.append("点“AI 总结”生成总结卡片")
         if paper.get("original_pdf") and not paper.get("translations"):
             actions.append("点“双语 PDF”生成双语 PDF")
         return actions
 
-    def checked_rows(self) -> list[dict]:
-        return [r for item, r in zip(self._paper_items(), self._rows)
-                if self._checkable(r) and r["selected"] and not item.isHidden()]
+    def _paper_expanded(self, index):
+        self._expanded.add(index.data(PAPER_ROLE))
+        self.table.setUniformRowHeights(False)
 
-    def _show_summary_progress(self, item, paper: dict):
-        """The paper the model is reading shows “阅读中 xx%” over a bar; every other paper its plain status."""
-        status = paper.get("summary_status", "")
-        reading = hasattr(self, "summarizer") and paper["key"] == self.summarizer.reading \
-            and status in ("排队中", "等待重试")
-        percent = self.summarizer.reading_percent() if reading else None
-        item.setText(SUMMARY_COLUMN, f"阅读中 {percent}%" if percent is not None else status)
-        item.setData(SUMMARY_COLUMN, PROGRESS_ROLE, percent)
+    def _paper_collapsed(self, index):
+        self._expanded.discard(index.data(PAPER_ROLE))
+        if not self._expanded.intersection(self.paper_model.positions):
+            self.table.setUniformRowHeights(True)
+
+    def checked_rows(self) -> list[dict]:
+        return [p for p in self.paper_model.rows if p["selected"] and self._checkable(p)]
 
     def refresh_progress(self):
         if not hasattr(self, "summarizer"):
             return
-        for item, paper in zip(self._paper_items(), self._rows):
-            if paper["key"] == self.summarizer.reading or item.data(SUMMARY_COLUMN, PROGRESS_ROLE) is not None:
-                self._show_summary_progress(item, paper)
+        key = self.summarizer.reading
+        pos = self.paper_model.positions.get(key)
+        reading = pos is not None and self.paper_model.rows[pos].get("summary_status") in ("排队中", "等待重试")
+        self.paper_model.update_progress(key, self.summarizer.reading_percent() if reading else None)
 
-    def paper_changed(self, item, column):
-        if not self._rows_populating and column == 0 and item.parent() is None:
-            checked = item.checkState(0) == Qt.CheckState.Checked
-            key = item.data(0, PAPER_ROLE)
-            for paper in self._rows:
-                if paper["key"] == key:
-                    paper["selected"] = checked
-            self._selection_count()
-            self.engine.command("choice", ([key], checked))
+    def paper_changed(self, key, checked):
+        self._selection_count()
+        self.engine.command("choice", ([key], checked))
 
     def header_clicked(self, section):
         if section != 0:
             return
-        rows = [(item, r) for item, r in zip(self._paper_items(), self._rows) if self._checkable(r) and not item.isHidden()]
+        model = self.paper_model
+        rows = [p for p in model.rows if self._checkable(p)]
         if not rows:
             return
-        checked = not all(r["selected"] for _, r in rows)
-        self._rows_populating = True
-        for item, paper in rows:
+        checked = not all(p["selected"] for p in rows)
+        for paper in rows:
             paper["selected"] = checked
-            item.setCheckState(0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
-        self._rows_populating = False
+        model.dataChanged.emit(model.index(0, 0), model.index(len(model.rows)-1, 0), [Qt.ItemDataRole.CheckStateRole])
         self._selection_count()
-        self.engine.command("choice", ([r["key"] for _, r in rows], checked))
+        self.engine.command("choice", ([p["key"] for p in rows], checked))
 
     def populate_rows(self, data):
-        current = self.table.currentItem()
-        keep = None
-        if current is not None:
-            child = current.data(0, CHILD_ROLE)
-            keep = ("child", child["key"]) if child else ("paper", current.data(0, PAPER_ROLE))
-        previous = self._rows
         self._rows = data["rows"]
-        rebuild = (len(previous) != len(self._rows) or any(
-            old["key"] != new["key"] or old.get("children") != new.get("children")
-            for old, new in zip(previous, self._rows)))
-        self._rows_populating = True
-        self.table.setUpdatesEnabled(False)
-        if rebuild:
-            self.table.clear()
-        restore = None
-        for row_index, paper in enumerate(self._rows):
-            if not rebuild and previous[row_index] == paper:
-                continue
-            top = QTreeWidgetItem(self.table) if rebuild else self.table.topLevelItem(row_index)
-            if not rebuild:
-                top.setData(0, Qt.ItemDataRole.CheckStateRole, None)
-                top.setData(5, Qt.ItemDataRole.ForegroundRole, None)
-                top.setData(8, Qt.ItemDataRole.ForegroundRole, None)
-            top.setData(0, PAPER_ROLE, paper["key"])
-            if self._checkable(paper):
-                top.setFlags(top.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                top.setCheckState(0, Qt.CheckState.Checked if paper["selected"] else Qt.CheckState.Unchecked)
-                top.setToolTip(0, "勾选后可以：" + "；".join(self._actions(paper)))
-            else:
-                top.setFlags(top.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
-                top.setToolTip(0, "已有 Markdown、AI 总结和双语 PDF，无需处理" if paper["markdowns"] else "没有 PDF，无法转换")
-            values = (paper["title"], paper["creator"], paper["collections"], paper["pdf_name"] or "—",
-                      paper.get("md_display", ""), paper.get("summary_status", ""), paper.get("translation_status", ""),
-                      paper["status"], paper["detail"])
-            for col, value in enumerate(values, 1):
-                top.setText(col, str(value))
-                top.setToolTip(col, str(value))
-            top.setToolTip(1, "\n".join(str(v) for v in values[:3] if v))
-            top.setToolTip(8, paper["detail"] or paper["status"])
-            if not paper["markdowns"] and paper["status"] != "已完成":
-                top.setForeground(5, QColor("#94a3b8"))
-            summary = paper.get("summary_status", "")
-            top.setToolTip(SUMMARY_COLUMN, paper.get("summary_detail") or summary)
-            top.setForeground(SUMMARY_COLUMN, QColor(
-                "#15803d" if summary in ("已完成", "已有总结") else "#b91c1c" if "失败" in summary
-                else "#b45309" if summary in ("等待中", "等待重试", "待更新插件")
-                else "#1d4ed8" if summary in ("排队中", "添加到 Zotero") else "#94a3b8"))
-            self._show_summary_progress(top, paper)
-            translation = paper.get("translation_status", "")
-            top.setToolTip(TRANSLATION_COLUMN, paper.get("translation_detail") or translation)
-            top.setForeground(TRANSLATION_COLUMN, QColor(
-                "#b45309" if "需检查" in translation else "#15803d" if translation == "已有双语"
-                else "#b91c1c" if "失败" in translation
-                else "#b45309" if translation in ("等待中", "待更新插件")
-                else "#1d4ed8" if translation.startswith(("翻译中", "排队中", "添加到 Zotero"))
-                else "#94a3b8"))
-            top.setData(TRANSLATION_COLUMN, PROGRESS_ROLE, translation_percent(translation))
-            status = paper["status"]
-            if status.startswith("已完成") or status == "已有 Markdown":
-                top.setForeground(8, QColor("#15803d"))
-            elif "失败" in status or "不可用" in status:
-                top.setForeground(8, QColor("#b91c1c"))
-            elif status in ("上传 PDF", "云端解析", "下载结果", "生成 Markdown", "添加到 Zotero", "排队中"):
-                top.setForeground(8, QColor("#1d4ed8"))
-            if not rebuild:
-                continue
-            for child in paper.get("children", []):
-                _, kind_name = CHILD_KINDS.get(child["kind"], ("📎", "附件"))
-                line = QTreeWidgetItem(top)
-                line.setFlags(line.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
-                line.setData(0, CHILD_ROLE, child)
-                name = child.get("filename") or child.get("title") or child["key"]
-                line.setText(1, name)
-                line.setIcon(1, icon("file"))
-                line.setToolTip(1, f"{kind_name} · {name}")
-                line.setText(2, kind_name)
-                line.setForeground(2, QColor("#64748b"))
-                where = "笔记（双击在 Zotero 中打开）" if child["kind"] == "note" else (
-                    str(self._child_path(child) or "") or "文件不在本机")
-                line.setText(9, where)
-                line.setToolTip(9, where)
-                if keep == ("child", child["key"]):
-                    restore = line
-            if paper["key"] in self._expanded:
-                top.setExpanded(True)
-            if keep == ("paper", paper["key"]):
-                restore = top
-        if restore is not None:
-            self.table.setCurrentItem(restore)
-        self.table.setUpdatesEnabled(True)
-        self._rows_populating = False
+        self._row_flags = data.get("flags")
         self.apply_row_filter()
-        statuses = [r["status"] for r in self._rows]
-        done = sum(s.startswith("已完成") for s in statuses)
-        has_md = sum(s == "已有 Markdown" for s in statuses)
-        waiting = sum(s in STATUS_FILTERS[1][1] for s in statuses)
-        failed = sum(bool(r.get("failed_tasks")) or "失败" in r["status"] for r in self._rows)
-        bilingual = sum(1 for r in self._rows if r.get("translations"))
-        self.summary.setText(f"Markdown  {has_md + done}    ·    双语  {bilingual}    ·    待处理  {waiting}    ·    失败  {failed}")
+        self.summary.setText(data.get("summary") or self._counts(self._rows))
         if data.get("scanned") and self._prompt_pending:
             self._prompt_pending = False
             QTimer.singleShot(0, self.offer_conversion)
 
+    @staticmethod
+    def _counts(rows):
+        statuses = [r["status"] for r in rows]
+        done = sum(s.startswith("已完成") for s in statuses)
+        has_md = statuses.count("已有 Markdown")
+        waiting = sum(s in STATUS_FILTERS[1][1] for s in statuses)
+        failed = sum(bool(r.get("failed_tasks")) or "失败" in r["status"] for r in rows)
+        bilingual = sum(1 for r in rows if r.get("translations"))
+        return f"Markdown  {has_md + done}    ·    双语  {bilingual}    ·    待处理  {waiting}    ·    失败  {failed}"
+
     def apply_row_filter(self, *_):
-        wanted = STATUS_FILTERS[self.status_filter.currentIndex()][1]
+        mode = self.status_filter.currentIndex()
+        wanted = STATUS_FILTERS[mode][1]
         query = self.paper_search.text().strip().casefold()
-        visible = 0
-        for item, paper in zip(self._paper_items(), self._rows):
-            matches = not wanted or any(w in paper["status"] for w in wanted)
-            if self.status_filter.currentIndex() == 4:
-                matches |= bool(paper.get("failed_tasks"))
-            if query and matches:
-                matches = any(query in str(paper.get(k, "")).casefold() for k in
-                              ("title", "creator", "collections", "pdf_name", "md_display")) or any(
-                              query in str(child.get("filename", "")).casefold() for child in paper.get("children", []))
-            item.setHidden(not matches)
-            visible += int(matches)
-        total = len(self._rows)
+        rows = self._rows
+        if wanted:
+            rows = [p for p in rows if any(w in p["status"] for w in wanted) or (mode == 4 and p.get("failed_tasks"))]
+        if query:
+            rows = [p for p in rows if query in p["search_text"]]
+        model = self.paper_model
+        current = self.table.currentIndex()
+        key = current.data(PAPER_ROLE) if not current.parent().isValid() else current.parent().data(PAPER_ROLE)
+        child = current.data(CHILD_ROLE)
+        scroll = self.table.verticalScrollBar()
+        previous_scroll = scroll.value()
+        same_list = bool(rows and model.rows and rows[0]["key"] == model.rows[0]["key"])
+        if model.replace(rows, self._row_flags if rows is self._rows else None):
+            self.table.setUniformRowHeights(True)
+            for expanded in self._expanded.intersection(model.positions):
+                self.table.expand(model.index(model.positions[expanded], 0))
+            if key in model.positions:
+                index = model.index(model.positions[key], 0)
+                if child:
+                    index = next((model.index(n, 0, index) for n, entry in enumerate(rows[index.row()]["children"])
+                                  if entry["key"] == child["key"]), index)
+                self.table.setCurrentIndex(index)
+            else:
+                self.table.scrollToTop()
+            if same_list and previous_scroll:
+                self.table.doItemsLayout()
+                scroll.setValue(previous_scroll)
+        self.refresh_progress()
+        visible, total = len(rows), len(self._rows)
         self.total_label.setText(str(total) if total == visible else f"{visible} / {total}")
-        self.table.show_placeholder(visible, total, bool(self.selected_collections()))
+        self.table.show_placeholder(visible, total, bool(self._browse_key or self.selected_collections()))
         self._selection_count()
 
     def _selection_count(self):
+        self.summary_btn.setEnabled(not self._preview_token)
+        self.translate_btn.setEnabled(not self._preview_token)
+        self.switch.setEnabled(self._watching or not self._preview_token)
+        self.delete_action.setEnabled(not self._preview_token)
+        if self._preview_token:
+            self.selected_label.setText("仅浏览")
+            self.selected_label.setToolTip("勾选左侧分类后可选择论文进行处理。")
+            return
         count = len(self.checked_rows())
-        hidden = sum(item.isHidden() and row["selected"] and self._checkable(row)
-                     for item, row in zip(self._paper_items(), self._rows))
+        hidden = 0 if self._rows is self.paper_model.rows else sum(
+            1 for row in self._rows if row["selected"] and self._checkable(row)) - count
         self.selected_label.setText(f"已勾选 {count} 篇" + (f" · 已隐藏 {hidden}" if hidden else ""))
         self.selected_label.setToolTip("新任务只处理当前可见的勾选项。筛选不影响已经启动的任务。")
 
@@ -2056,8 +2198,49 @@ class Window(QMainWindow):
                     self._prompt_pending = False
                     self.engine.command("start", resume)
         elif kind == "rows":
-            self.populate_rows(data)
+            self._batch_views.clear()
+            self._batch_rows = data["rows"]
+            self._batch_scope = data["scope"]
+            self._show_collection(scanned=data.get("scanned"))
+        elif kind == "preview_titles":
+            token, papers, *complete = data
+            if token is not self._preview_token:
+                return
+            if complete and token[0][0] == "__all__":
+                self._library_titles = (token[0][2], papers)
+            for p in papers:
+                p.update(preview=True, selected=False, pdf_key="", pdf_name="", status="读取中", detail="正在读取附件",
+                         search_text="\n".join((p["title"], p["creator"], p["collections"])).casefold())
+            self.populate_rows({"rows": papers})
+            if not complete and not self.paper_search.text().strip() and not self.status_filter.currentIndex():
+                self.total_label.setText(f"{len(papers)}+")
+            self.summary.setText("已显示全部标题，正在读取附件…" if complete else "已显示首批标题，正在读取完整列表和附件…")
+        elif kind == "preview":
+            token, marker, rows, error = data
+            if token is not self._preview_token:
+                return
+            self._preview_busy = False
+            if error:
+                if token[0] in self._preview_cache:
+                    self.selected_label.setText("仅浏览 · 缓存")
+                    self.statusBar().showMessage("刷新失败，仍显示上次的列表。" + error, 15000)
+                else:
+                    self.populate_rows({"rows": []})
+                    self.table.empty_title.setText("读取分类失败")
+                    self.table.empty_hint.setText(error)
+            else:
+                if marker:
+                    self._preview_watch.start()
+                summary = self.summary.text() if rows is self._rows else self._counts(rows)
+                self._preview_cache[token[0]] = (rows, marker, summary)
+                if len(self._preview_cache) > 8:
+                    self._preview_cache.popitem(last=False)
+                if rows is self._rows:
+                    self._selection_count()
+                else:
+                    self.populate_rows({"rows": rows, "summary": summary})
         elif kind == "bridge_info":
+            self._library_titles = None
             self.updates.show_bridge(data)
         elif kind == "connection":
             ready = "插件已连接" in data
@@ -2075,6 +2258,7 @@ class Window(QMainWindow):
                 self.statusBar().showMessage(data, 15000)
         elif kind == "watching":
             self._watching = data
+            self.switch.setEnabled(data or not self._preview_token)
             self.switch.setText("暂停转换" if data else "开始转换")
             self.switch.setIcon(icon("pause" if data else "play", "#ffffff"))
             self.switch.setObjectName("danger" if data else "primary")
@@ -2178,6 +2362,7 @@ class Window(QMainWindow):
             event.ignore()
             return
         self.updates.shutdown()
+        self._stop_preview()
         self._engine_install_cancel.set()
         self.engine.close()
         self.summarizer.close()
