@@ -56,8 +56,8 @@ class TestRelease(unittest.TestCase):
         self.assertTrue(release.setup.url.startswith(u.PROJECT + "/releases/download/v2.9.0/"))
 
     def test_same_main_new_plugin(self):
-        self.meta["tag_name"] = "v2.8.8"
-        self.plugin["update_link"] = self.plugin["update_link"].replace("2.9.0","2.8.8")
+        self.meta["tag_name"] = "v" + u.__version__
+        self.plugin["update_link"] = self.plugin["update_link"].replace("2.9.0", u.__version__)
         release = self.release()
         self.assertIsNone(release.setup)
         self.assertEqual(release.plugin.version,"2.3.4")

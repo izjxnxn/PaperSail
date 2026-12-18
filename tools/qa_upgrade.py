@@ -1,4 +1,4 @@
-"""Isolated Windows acceptance. Arguments are the two unmodified historical SOURCE archives."""
+"""Isolated Windows acceptance. Pass historical source ZIPs with their matching installers alongside."""
 from __future__ import annotations
 import importlib.util
 import json
@@ -22,9 +22,17 @@ from zotero_mineru.upgrade import DB, MARKER
 from tools.package_release import digest
 
 HISTORY = {
+    "2.8.8": "26b5d320661bcce2e7633a7c6ced03c4b870111727c8330e1fd1a7a5a754b8b0",
     "2.8.7": "818e792838c0f1a767d54e3135ba4fbd6b6068933d55ff99f76ed18a22076843",
     "2.8.5": "c8fbccbf184c0423d1e238ebf5a7391e7bd87c1e85c5b54b59a17a5c00cf9a8e",
     "2.8.6": "59ef01c33e84a801ee6fbabee63a6328c67113bb0ca156e24c861954881539e0",
+}
+INSTALLERS = {
+    # SHA-256 of the historical installer and its installed executable.
+    "2.8.7": ("0b096061fb6f46e1ef59c75ca83f9712bd28bb44a11ba88ce2a0871a5995280a",
+              "458882a21ab370c3fbcce49c97177c169f6264a521bc4f08ae6e783ce826cbe9"),
+    "2.8.8": ("b4a90958d6ff23ac46ea8cb4c18d7950c76397fcb29c47f40762aeed9f711883",
+              "e597cb52ec7fa6697b38281686eb481053d37df2c2cee03199bccd87f8ad32c2"),
 }
 DIST = ROOT / "dist"
 SETUP = DIST / f"PaperSail-{__version__}-Setup-x64.exe"
@@ -135,13 +143,14 @@ def scenario(tmp, version, archive, installed):
         run(SETUP, "/VERYSILENT", "/SP-", "/SUPPRESSMSGBOXES", "/NOICONS", "/NORESTART",
             "/DIR="+str(program), "/LOG="+str(tmp/"setup.log"), fail=fail)
     if installed:
-        if version == "2.8.7":
-            prior = archive.with_name("PaperSail-2.8.7-Setup-x64.exe")
-            assert digest(prior) == "0b096061fb6f46e1ef59c75ca83f9712bd28bb44a11ba88ce2a0871a5995280a"
+        if version in INSTALLERS:
+            prior = archive.with_name(f"PaperSail-{version}-Setup-x64.exe")
+            setup_sha, exe_sha = INSTALLERS[version]
+            assert digest(prior) == setup_sha
             run(prior, "/VERYSILENT", "/SP-", "/SUPPRESSMSGBOXES", "/NOICONS", "/NORESTART",
                 "/DIR="+str(program), "/LOG="+str(tmp/"old-setup.log"))
-            assert digest(exe) == digest(prior.parent/"PaperSail.exe")
-            assert (program/"installed-version.txt").read_text()=="2.8.7"
+            assert digest(exe) == exe_sha
+            assert (program/"installed-version.txt").read_text() == version
         if version == "2.8.5":
             (home/"application.lock").write_text("busy")
             setup(fail=True)
@@ -196,9 +205,9 @@ def scenario(tmp, version, archive, installed):
 
 if __name__ == "__main__":
     if len(sys.argv)<2:
-        raise SystemExit("qa_upgrade.py <2.8.7-source.zip> [other historical archives]")
+        raise SystemExit("qa_upgrade.py <PaperSail-2.8.8-source.zip> [other historical archives]")
     for archive in sys.argv[1:]:
         version = next(k for k,v in HISTORY.items() if digest(Path(archive)) == v)
         for installed in (False, True):
-            with tempfile.TemporaryDirectory(prefix="QA288-") as folder:
+            with tempfile.TemporaryDirectory(prefix="PaperSail-") as folder:
                 scenario(Path(folder).resolve(), version, Path(archive), installed)

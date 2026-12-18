@@ -1,26 +1,22 @@
-# 文舟 PaperSail V2.8.8
+# 文舟 PaperSail V2.8.9
 
-[下载安装版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.8/PaperSail-2.8.8-Setup-x64.exe) · [下载便携版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.8/PaperSail-2.8.8-Portable-x64.zip) · [桥接插件](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.8/mineru-zotero-bridge.xpi) · [SHA-256 校验值](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.8/SHA256SUMS.txt)
+[下载安装版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.9/PaperSail-2.8.9-Setup-x64.exe) · [下载便携版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.9/PaperSail-2.8.9-Portable-x64.zip) · [SHA-256 校验值](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.9/SHA256SUMS.txt)
 
-Windows 10 / 11 x64。安装版和便携版任选其一，都包含 **文舟桥接 2.3.4** 和 **BabelDocWorker 2.8.8（BabelDOC 0.8.2）**。无需安装 Python。请从本仓库下载，程序未数字签名。
+**本次修复了滚动页面时意外更改设置的问题。** 鼠标停在解析模型、文档语言、保存方式、服务商或端口等控件上，即使刚点击过，滚轮也只滚动页面。展开菜单后可以滚动查看列表，再单击选项。键盘选择、手动输入和数值微调按钮保持可用。
 
-## V2.8.5 用户可以直接升级
+适用 Windows 10 / 11 x64。安装版与便携版任选其一，均包含桥接插件和独立引擎包，无需 Python。程序未数字签名，请从本仓库下载并核对 SHA-256。
 
-1. 在原电脑、原 Windows 账户下，等任务结束，右击托盘图标退出。按 `Win + R` 打开 `%LOCALAPPDATA%\ZoteroMinerU`，备份整个目录，另行备份文库和外部输出。使用自定义路径的用户备份实际数据目录。
-2. 运行 `PaperSail-2.8.8-Setup-x64.exe`，使用默认程序目录。**无需卸载旧版或逐版升级，不要覆盖旧便携目录或删除数据目录。** 选择便携版时解压至新目录，运行 `PaperSail.exe`。
-3. 从开始菜单打开文舟。若旧版使用 `MINERU_ZOTERO_HOME` 或 `--data-dir`，首次打开前继续指定同一路径。安装器会预检，首次迁移会在原数据目录的 `backups\before-2.8.8-*` 中备份配置、配对、术语表及任务数据库。
-4. 核对服务配置、历史任务、输出路径和自动任务，再开始批量处理。若出现空白配置，先退出并核对账户及数据目录。不要用旧备份覆盖已产生新任务的数据库。换电脑或账户后可能需要重新输入密钥。
+## 从 V2.8.8 正式版升级
 
-## 两个组件请分别确认
+1. **先备份。** 等当前任务结束，从托盘退出文舟。建议复制整个 `%LOCALAPPDATA%\ZoteroMinerU` 目录，并单独备份文库及外部输出。若使用自定义路径，请备份实际数据目录。
+2. **检查更新。** 重新打开 V2.8.8，进入“设置 → 关于与更新”，点击“检查更新”。默认每天首次启动时自动检查。若已勾选“自动下载新版安装包，安装前仍需确认”，发现新版后会自动下载并校验安装包。
+3. **安装版**可点击“下载更新”，校验通过后选择“退出并安装”或“任务结束后安装”，按向导使用原安装位置。**便携版**请点击“便携版”，下载后退出旧程序，完整解压到新目录再运行 `PaperSail.exe`。
+4. **核对数据。** 沿用同一台电脑、同一 Windows 账户和同一数据目录，无需卸载旧版。保留原来的 `MINERU_ZOTERO_HOME` 或 `--data-dir` 参数。首次迁移会在数据目录的 `backups\before-2.8.9-*` 下创建配置和任务库快照。启动后核对模型、输出目录、自动任务及历史记录。
 
-- **Zotero 桥接插件**　V2.8.5 用户须手动更新一次。在 Zotero 的“工具 → 插件 → 齿轮 → 从文件安装插件”中选择随包的 [mineru-zotero-bridge.xpi](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.8/mineru-zotero-bridge.xpi)，无需先卸载。按提示重启，回文舟“设置 → 关于与更新”点“重新检测”，确认 2.3.4 已匹配。此后 Zotero 可按插件更新设置检查新版。
-- **翻译引擎**　在“设置 → 关于与更新”点“升级至 2.8.8”或“启用 2.8.8”。缺包时可导入[独立引擎 ZIP](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.8/BabelDocWorker-2.8.8-Windows-x64.zip)。完成后点“检查翻译引擎”。缺失的模型和字体首次按需下载，约 300 MB。只转换 Markdown 或总结可跳过。
-- **自动更新和回退**　主程序与引擎各自每日检查，自动下载或切换默认关闭。需要自动升级引擎时勾选“空闲时自动下载、校验并切换”并保存。翻译结束后可回退到上一个校验通过的受管理引擎，回退后会暂停自动重装该版本。
+## 旧版本与组件
 
-## 相比 V2.8.5
+- **V2.8.5** 可以直接安装本版。请先备份并从托盘退出，使用独立安装目录，避免覆盖旧便携版文件夹。随后在 Zotero 的“工具 → 插件 → 齿轮 → 从文件安装插件”中选择 [mineru-zotero-bridge.xpi](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.9/mineru-zotero-bridge.xpi)，手动升级一次。
+- **仓库更名前的 2.8.7、2.8.8 测试包**若出现大小限制或插件清单地址错误，请直接下载本页安装版手动升级。
+- 桥接插件仍为 **2.3.4**，翻译引擎仍为 **BabelDocWorker 2.8.8 / BabelDOC 0.8.2**。已安装对应版本的用户无需重复操作。旧引擎可在“设置 → 关于与更新”中选择“升级至 2.8.8”。
 
-- 新增文舟界面、图标、按用户安装和便携发行，改进任务恢复、数据迁移与备份。
-- 更新入口迁至 PaperSail，新增安装包、插件与独立引擎的版本及完整性检查。主程序安装仍需用户确认。
-- 更新双语 PDF 排版引擎，改进编号参考文献页处理。复杂公式、插图和混排页面仍需对照原文检查。
-
-使用早期 2.8.8 测试包时请手动安装本次正式版一次，同版本不会自动覆盖。详见[完整升级指南](https://github.com/izjxnxn/PaperSail/blob/v2.8.8/README.md)和[使用手册](https://github.com/izjxnxn/PaperSail/blob/v2.8.8/使用说明.md)。
+若升级后看不到历史记录，先退出，核对实际数据目录和 Windows 账户，保留原备份。详见[完整升级指南](https://github.com/izjxnxn/PaperSail/blob/v2.8.9/README.md)和[使用手册](https://github.com/izjxnxn/PaperSail/blob/v2.8.9/使用说明.md)。

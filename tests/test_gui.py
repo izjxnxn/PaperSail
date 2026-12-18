@@ -10,8 +10,10 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QWheelEvent
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox, QScrollArea, QSpinBox
 
 from test_core import PNG, Harness, item
 from zotero_mineru.clients import MinerUClient
@@ -79,6 +81,91 @@ class CheckboxTests(unittest.TestCase):
 
     def row(self, key):
         return next(n for n, r in enumerate(self.window._rows) if r["key"] == key)
+
+    def test_wheel_never_steps_choices_or_numbers(self):
+        w = self.window
+        combos = w.findChildren(QComboBox)
+        spins = w.findChildren(QSpinBox)
+        self.assertIn(w.model, combos)
+        self.assertIn(w.research_provider, combos)
+        self.assertIn(w.status_filter, combos)
+        self.assertIn(w.port, spins)
+        for field in combos + spins:
+            with self.subTest(field=next((k for k, v in vars(w).items() if v is field), field)):
+                changes = []
+                signal = field.currentIndexChanged if isinstance(field, QComboBox) else field.valueChanged
+                signal.connect(changes.append)
+                pos = field.rect().center()
+                for delta in (-120, 120, -240, 240):
+                    event = QWheelEvent(pos, field.mapToGlobal(pos), QPoint(), QPoint(0, delta),
+                                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                                        Qt.ScrollPhase.NoScrollPhase, False)
+                    APP.sendEvent(field, event)
+                self.assertEqual(changes, [])
+
+    def test_scroll_settings_and_select_explicitly(self):
+        w = self.window
+        w.tabs.setCurrentWidget(w.settings_page)
+        w.show()
+        APP.processEvents()
+        area = w.settings_page.findChild(QScrollArea)
+        bar = area.verticalScrollBar()
+        for field in (w.model, w.language, w.llm_model, w.port):
+            area.ensureWidgetVisible(field)
+            field.setFocus()
+            APP.processEvents()
+            self.assertTrue(field.hasFocus())
+            before = field.currentText() if isinstance(field, QComboBox) else field.value()
+            start = bar.value()
+            delta = -120 if start < bar.maximum() else 120
+            pos = field.mapTo(w, field.rect().center())
+            QTest.wheelEvent(w.windowHandle(), pos, QPoint(0, delta))
+            APP.processEvents()
+            self.assertNotEqual(bar.value(), start)
+            self.assertEqual(field.currentText() if isinstance(field, QComboBox) else field.value(), before)
+
+        combo = w.model
+        area.ensureWidgetVisible(combo)
+        APP.processEvents()
+        QTest.mouseClick(combo, Qt.MouseButton.LeftButton)
+        view = combo.view()
+        self.assertTrue(view.isVisible())
+        # Let Qt finish suppressing the mouse release that opened the popup.
+        QTest.qWait(APP.doubleClickInterval() + 50)
+        target = 1 - combo.currentIndex()
+        row = view.model().index(target, 0)
+        QTest.mouseMove(view.viewport(), view.visualRect(row).center())
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(row).center())
+        APP.processEvents()
+        self.assertEqual(combo.currentIndex(), target)
+        self.assertTrue(w.save_settings())
+        self.assertEqual(Config(w.config.home).data["model"], combo.itemData(target))
+
+    def test_open_model_list_scrolls_without_replacing_typed_model(self):
+        w = self.window
+        w.tabs.setCurrentWidget(w.settings_page)
+        w.show()
+        combo = w.llm_model
+        combo.addItems([f"example-{i}" for i in range(80)])
+        combo.setEditText("custom-model")
+        w.settings_page.findChild(QScrollArea).ensureWidgetVisible(combo)
+        combo.showPopup()
+        APP.processEvents()
+        try:
+            view = combo.view()
+            bar = view.verticalScrollBar()
+            bar.setValue(0)
+            self.assertTrue(view.isVisible())
+            viewport = view.viewport()
+            pos = viewport.rect().center()
+            APP.sendEvent(viewport, QWheelEvent(pos, viewport.mapToGlobal(pos), QPoint(), QPoint(0, -120),
+                                                 Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                                                 Qt.ScrollPhase.NoScrollPhase, False))
+            APP.processEvents()
+            self.assertGreater(bar.value(), 0)
+            self.assertEqual(combo.currentText(), "custom-model")
+        finally:
+            combo.hidePopup()
 
     def test_engine_rollback_hold_blocks_auto_only(self):
         from zotero_mineru import engine_updates as eu
@@ -270,9 +357,11 @@ class CheckboxTests(unittest.TestCase):
         import hashlib
         box = self.window.updates
         body = b"simulated installer"
-        asset = updates.Asset("PaperSail-2.8.9-Setup-x64.exe", "https://github.com/", hashlib.sha256(body).hexdigest(),
-                              len(body),"2.8.9")
-        release = updates.Release("2.8.9","notes",asset,None,None)
+        major, minor, patch = updates.version(updates.__version__)
+        future = f"{major}.{minor}.{patch + 1}"
+        asset = updates.Asset(f"PaperSail-{future}-Setup-x64.exe", "https://github.com/", hashlib.sha256(body).hexdigest(),
+                              len(body), future)
+        release = updates.Release(future, "notes", asset, None, None)
         with mock.patch.object(updates, "check",return_value=release) as check, \
                 mock.patch.object(updates,"stream",return_value=[body]), \
                 mock.patch.object(box,"offer") as offer:
