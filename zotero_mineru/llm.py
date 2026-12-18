@@ -90,6 +90,8 @@ class LLMClient:
         if not self.key and provider != "ollama":
             raise ServiceError("请在设置中填写大模型 API Key。", auth=True)
         self.session = requests.Session()
+        self.cancelled = lambda: False
+        self.requests_sent = 0
 
     @property
     def display(self) -> str:
@@ -181,6 +183,9 @@ class LLMClient:
         while True:
             try:
                 call = self._anthropic if self.protocol == "anthropic" else self._openai
+                if self.cancelled():
+                    raise ServiceError("已停止，未发出后续模型请求。")
+                self.requests_sent += 1
                 text, truncated, used = call(system, messages, max_tokens, temperature)
             except ContextTooLong as error:
                 # A large output budget can itself overflow the context window; shrink the budget, not the paper.
@@ -218,7 +223,10 @@ class LLMClient:
                         continue
                 attempt += 1
                 if error.retryable and attempt <= 3:
-                    time.sleep(5 * 2 ** (attempt - 1))
+                    for _ in range(5 * 2 ** (attempt - 1)):
+                        if self.cancelled():
+                            raise ServiceError("已停止，取消模型重试。")
+                        time.sleep(1)
                     continue
                 raise
             usage = {k: usage[k] + used[k] for k in usage}

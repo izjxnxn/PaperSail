@@ -63,7 +63,7 @@ DEFAULTS = {
     "resume_switch": False,
     # AI 论文总结：服务商、各服务商的接口地址与模型（API Key 另行加密保存）。
     "llm_provider": "deepseek", "llm_bases": {}, "llm_models": {},
-    "summary_language": "zh", "summary_auto": True, "summary_note": True,
+    "summary_language": "zh", "summary_auto": False, "summary_note": True,
     # deep: 逐段精读全文 → 综合撰写 → 核对补全；quick: 单次通读。
     # 0 = 自动：不自行限制输入/输出长度，按模型上下文与输出上限处理；超长论文才分段（每段 summary_part_tokens）。
     "summary_depth": "deep", "summary_part_tokens": 30000,
@@ -81,6 +81,8 @@ DEFAULTS = {
     "translate_provider": "", "translate_model": "", "translate_qps": 8, "translate_font": "serif",
     "translate_keep_refs": False, "translate_auto_terms": True, "translate_mono": False,
     "settings_version": 3,
+    "check_updates": True, "download_updates": False,
+    "check_engine_updates": True, "auto_install_engine": False,
 }
 
 
@@ -96,12 +98,18 @@ class Config:
         # Optional keys for the scholarly databases used by new-paper tracking: {"s2": …, "openalex": …}.
         self.scholar_keys: dict[str, str] = {}
         self.load_error = ""
+        self._extra = {}
         if self.path.exists():
             try:
                 saved = json.loads(self.path.read_text(encoding="utf-8"))
+                if not isinstance(saved, dict) or not isinstance(saved.get("settings_version", 0), int) or any(
+                        not isinstance(saved.get(k, {}), dict) for k in ("llm_keys_dpapi", "scholar_keys_dpapi")):
+                    raise ValueError("Invalid settings")
             except (OSError, ValueError):
                 saved = {}
-                self.load_error = "设置文件损坏，已恢复默认设置，请重新填写并保存。"
+                self.load_error = "设置文件损坏或暂时不可读。"
+            self._extra = {k: v for k, v in saved.items() if k not in DEFAULTS and k not in
+                           ("token_dpapi", "llm_keys_dpapi", "scholar_keys_dpapi")}
             self.data.update({key: value for key, value in saved.items() if key in DEFAULTS})
             if saved.get("settings_version", 0) < 3:
                 # 2.1 capped output at 8192 tokens, which truncated thinking models; lengths are automatic now.
@@ -110,24 +118,28 @@ class Config:
                 try:
                     self.token = _dpapi(base64.b64decode(saved["token_dpapi"]), True).decode("utf-8")
                 except (OSError, ValueError, RuntimeError):
-                    self.load_error = "无法解密原 Token，请在设置中重新填写并保存。"
+                    self.load_error = "无法解密原 Token。"
             for provider, blob in (saved.get("llm_keys_dpapi") or {}).items():
                 try:
                     self.llm_keys[provider] = _dpapi(base64.b64decode(blob), True).decode("utf-8")
                 except (OSError, ValueError, RuntimeError):
-                    self.load_error = "无法解密大模型 API Key，请在设置中重新填写并保存。"
+                    self.load_error = "无法解密大模型 API Key。"
             for name, blob in (saved.get("scholar_keys_dpapi") or {}).items():
                 try:
                     self.scholar_keys[name] = _dpapi(base64.b64decode(blob), True).decode("utf-8")
                 except (OSError, ValueError, RuntimeError):
-                    self.load_error = "无法解密文献数据库 API Key，请在研究综述页重新填写并保存。"
+                    self.load_error = "无法解密文献数据库 API Key。"
         if self.data["storage_mode"] not in ("import", "link"):
             self.data["storage_mode"] = "import"
         pairing_path = self.home / "bridge.json"
         try:
             self.pairing = json.loads(pairing_path.read_text(encoding="utf-8")) if pairing_path.exists() else {}
+            if pairing_path.exists() and (not isinstance(self.pairing, dict)
+                    or not isinstance(self.pairing.get("token"), str) or len(self.pairing["token"]) < 32):
+                raise ValueError("Invalid pairing")
         except (OSError, ValueError):
             self.pairing = {}
+            self.load_error = "桥接配对文件损坏或暂时不可读。"
         if len(self.pairing.get("token", "")) < 32:
             self.pairing["token"] = secrets.token_urlsafe(32)
 
@@ -135,7 +147,9 @@ class Config:
         return list(dict.fromkeys([str(self.work_dir.resolve()), str(Path(self.data["output_root"]).resolve())]))
 
     def save(self) -> None:
-        saved = dict(self.data)
+        if self.load_error:
+            raise RuntimeError("原配置未被覆盖。请先备份并修复 settings.json 或恢复原账户后重启。" + self.load_error)
+        saved = {**self._extra, **self.data}
         saved["token_dpapi"] = base64.b64encode(_dpapi(self.token.encode("utf-8"))).decode("ascii") if self.token else ""
         saved["llm_keys_dpapi"] = {provider: base64.b64encode(_dpapi(key.encode("utf-8"))).decode("ascii")
                                    for provider, key in self.llm_keys.items() if key}

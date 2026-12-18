@@ -17,6 +17,8 @@ import time
 
 import requests
 
+from urllib.parse import quote
+
 from .clients import ServiceError
 
 S2_BASE = "https://api.semanticscholar.org"
@@ -29,7 +31,16 @@ MMR_LAMBDA = 0.7
 def normalize_doi(value: str | None) -> str:
     value = (value or "").strip().lower()
     value = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value)
-    return value if value.startswith("10.") else ""
+    return value if re.fullmatch(r"10\.[0-9]{1,9}/[^\s\x00-\x1f]+", value) else ""
+
+
+def item_doi(data: dict) -> str:
+    direct = normalize_doi(data.get("DOI"))
+    if direct:
+        return direct
+    matches = [m[1] for line in (data.get("extra") or "").splitlines()
+               if (m := re.fullmatch(r"\s*DOI\s*:\s*(10\.[0-9]{4,9}/\S+)\s*", line, re.I))]
+    return normalize_doi(matches[0]) if len(matches) == 1 else ""
 
 
 def normalize_title(value: str | None) -> str:
@@ -133,14 +144,22 @@ class ScholarClient:
     def _new_session(use_proxy: bool) -> requests.Session:
         session = requests.Session()
         session.trust_env = use_proxy
-        session.headers["User-Agent"] = "ZoteroMinerU/2.7 (research tracking; +https://github.com/opendatalab/MinerU)"
+        session.headers["User-Agent"] = "PaperSail (research tracking; +https://github.com/izjxnxn/PaperSail)"
         return session
+
+    def _delay(self, seconds):
+        while seconds > 0:
+            if self.cancelled():
+                raise ServiceError("已停止。")
+            interval = min(0.2, seconds)
+            self.sleep(interval)
+            seconds -= interval
 
     def _wait(self, service: str):
         with self.lock:
             delay = self.last[service] + self.pause[service] - time.monotonic()
             if delay > 0:
-                self.sleep(delay)
+                self._delay(delay)
             self.last[service] = time.monotonic()
 
     def request(self, service: str, method: str, url: str, *, params=None, json=None, tries: int | None = None,
@@ -171,6 +190,8 @@ class ScholarClient:
             if self.cancelled():
                 raise ServiceError("已停止。")
             self._wait(service)
+            if self.cancelled():
+                raise ServiceError("已停止。")
             self.requests += 1
             route = self.route[service]
             try:
@@ -187,7 +208,7 @@ class ScholarClient:
                 if attempt + 1 >= tries:
                     raise ServiceError(f"无法连接 {name}，请检查网络或代理。", retryable=True) from None
                 self.on_wait(min(60, 4 * 2 ** attempt), f"连接 {name} 失败")
-                self.sleep(min(60, 4 * 2 ** attempt))
+                self._delay(min(60, 4 * 2 ** attempt))
                 continue
             if response.status_code == 404:
                 return None
@@ -198,7 +219,7 @@ class ScholarClient:
                 retry_after = response.headers.get("Retry-After", "")
                 wait = min(90, float(retry_after) if retry_after.isdigit() else 4 * 2 ** attempt)
                 self.on_wait(wait, f"{'Semantic Scholar' if service == 's2' else 'OpenAlex'} 繁忙（HTTP {response.status_code}）")
-                self.sleep(wait)
+                self._delay(wait)
                 continue
             if not response.ok:
                 detail = response.text[:200].replace(self.openalex_key or "\0", "[密钥已隐藏]")
@@ -230,7 +251,8 @@ class ScholarClient:
             start += len(chunk)
         for n in range(start, len(ids)):
             try:
-                result[n] = self.request("s2", "GET", f"{self.s2_base}/graph/v1/paper/{ids[n]}", params={"fields": fields})
+                identifier = quote(ids[n], safe=":/")
+                result[n] = self.request("s2", "GET", f"{self.s2_base}/graph/v1/paper/{identifier}", params={"fields": fields})
             except ServiceError as error:
                 if not error.retryable:
                     raise
@@ -259,7 +281,10 @@ class ScholarClient:
     # ---------------------------------------------------------------- OpenAlex
     def openalex_work(self, doi: str) -> dict | None:
         """Free single-record lookup: OpenAlex id, reference list and citation count of a DOI."""
-        return self.request("openalex", "GET", f"{self.openalex_base}/works/doi:{doi}",
+        doi = normalize_doi(doi)
+        if not doi:
+            return None
+        return self.request("openalex", "GET", f"{self.openalex_base}/works/doi:{quote(doi)}",
                             params={"select": "id,doi,referenced_works,cited_by_count,publication_year"})
 
     @property

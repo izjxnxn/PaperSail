@@ -35,7 +35,8 @@ else:
 # optional pymupdf.layout is importable; BabelDOC never uses it, so that import is made to fail as "not installed".
 sys.modules["pymupdf.layout"] = None
 
-PROMPT_VERSION = "zmt-1"
+PROMPT_VERSION = "zmt-2"
+WORKER_VERSION = "2.8.8"
 STAGES = {  # BabelDOC stage names → what the user sees
     "Parse PDF and Create Intermediate Representation": "解析 PDF", "DetectScannedFile": "检查是否扫描版",
     "Parse Page Layout": "识别版面", "Parse Paragraphs": "识别段落", "Parse Formulas and Styles": "识别公式与样式",
@@ -50,7 +51,8 @@ THINKING_OFF = {
 }
 LANGUAGES = {"zh": "Simplified Chinese (简体中文)"}
 ERRORS = {  # BabelDOC exceptions → messages for the user; none of them improves by retrying
-    "ScannedPDFError": "这是扫描版 PDF（页面是图片，没有文字层），保留排版翻译暂不支持。",
+    "ScannedPDFError": "此扫描件缺少可用的文字层，请先进行 OCR。",
+    "ParserResourceLimitError": "PDF 超过安全解析限制，请检查文件或拆分后重试。",
     "ExtractTextError": "无法从这个 PDF 中提取文字（文字层损坏或加密）。",
     "InputFileGeneratedByBabelDOCError": "这个 PDF 本身就是翻译生成的文件，无需再翻译。",
     "ContentFilterError": "大模型服务商的内容审核拒绝了部分文字，请换用其他模型。",
@@ -74,7 +76,7 @@ def system_prompt(lang_out: str, keep_references: bool) -> str:
     if keep_references:
         prompt += (" If an item is an entry of a bibliography or reference list, output that item exactly as given, "
                    "without translating any part of it.")
-    return prompt
+    return prompt + " Keep numbered bibliography entries separate, starting each entry on its own line."
 
 
 class StatsHandler(logging.Handler):
@@ -145,60 +147,82 @@ def make_translator(job: dict, key: str):
         def do_llm_translate(self, text, rate_limit_params: dict = None):
             if text is None:  # BabelDOC's capability probe
                 return None
-            return self._chat(text)
+            return translate_entries(text, self._chat, job.get("keep_references", False))
 
         def do_translate(self, text, rate_limit_params: dict = None):
-            return self._chat("Translate the following text. Keep every placeholder such as {v1} and every tag such as "
-                              "<b>…</b> exactly as it is. Output only the translation.\n\n" + text)
+            return translate_entries(text, lambda part: self._chat(
+                "Translate the following text. Keep every placeholder such as {v1} and every tag such as "
+                "<b>…</b> exactly as it is. Output only the translation.\n\n" + part), job.get("keep_references", False))
 
     return LLMTranslator()
 
 
 def patch_fonts():
     """BabelDOC sets italic Chinese in a handwriting (Kai) face; papers read better with the regular serif/sans face."""
-    from babeldoc.assets import assets
+    from babeldoc.assets import embedding_assets_metadata as metadata
 
-    original = assets.get_font_family
+    original = metadata.get_font_family
 
     def font_family(lang_code):
         family = dict(original(lang_code))
         family["script"] = []
         return family
 
-    assets.get_font_family = font_family
+    metadata.get_font_family = font_family
 
 
-def patch_reference_split():
-    """Start a new paragraph at every numbered entry of a list ("43. Raghu P, …", "[43] …").
+def translate_entries(text, send, keep):
+    """Split numbered references at the translator boundary. Never rewrite Rust's page geometry."""
+    def parts(s):
+        if not LIST_ENTRY.match(s) or not re.search(r'\b(?:19|20)\d{2}\b|doi\b|et al\.', s, re.I):
+            return None
+        return re.split(r'(?<=\S)\s+(?=(?:\[\d{1,3}\]|\d{1,3}\.)\s+[A-Z])', s)
 
-    BabelDOC only splits after a short line, so a reference whose predecessor ends with a full-width line was merged
-    into it and the two entries were translated and set as one block."""
-    from babeldoc.format.pdf.document_il.midend import paragraph_finder as finder
+    # A structured prompt requires one output per original id, even for merged references.
+    for match in reversed(list(re.finditer(r'\[\s*\{\s*"id"\s*:', text))):
+        try:
+            batch, size = json.JSONDecoder().raw_decode(text[match.start():])
+        except ValueError:
+            continue
+        if not batch or not all(isinstance(b, dict) and "id" in b and isinstance(b.get("input"), str) for b in batch):
+            continue
+        refs = {b["id"]: parts(b["input"]) for b in batch}
+        if not any(refs.values()):
+            return send(text)
+        rest = [b for b in batch if not refs[b["id"]]]
+        outputs = {}
+        if rest:
+            reduced = text[:match.start()] + json.dumps(rest, ensure_ascii=False, indent=2) + text[match.start()+size:]
+            reply = send(reduced)
+            try:
+                outputs = {str(row["id"]): row["output"] for row in json.loads(reply)}
+            except (TypeError, ValueError, KeyError):
+                raise ValueError("模型返回的参考文献批次格式异常") from None
+        for key, entries in refs.items():
+            if entries:
+                outputs[str(key)] = "\n".join(entries if keep else [send("Translate this reference, preserving numbering. "
+                    "Output only the translation.\n\n" + part) for part in entries])
+        return json.dumps([{"id": b["id"], "output": outputs[str(b["id"])]} for b in batch], ensure_ascii=False)
+    entries = parts(text)
+    return send(text) if not entries else "\n".join(entries if keep else map(send, entries))
 
-    original = finder.ParagraphFinder.process_independent_paragraphs
 
-    def process_independent_paragraphs(self, paragraphs, median_width):
-        index = 0
-        while index < len(paragraphs):
-            paragraph = paragraphs[index]
-            lines = paragraph.pdf_paragraph_composition
-            texts = ["".join(c.char_unicode or "" for c in part.pdf_line.pdf_character) if part.pdf_line else ""
-                     for part in lines]
-            starts = [n for n, text in enumerate(texts) if n and LIST_ENTRY.match(text)]
-            # Only lists: the paragraph starts with an entry, or holds at least two (body text rarely does).
-            if starts and (LIST_ENTRY.match(texts[0]) or len(starts) >= 2):
-                split = starts[0]
-                tail = finder.PdfParagraph(box=finder.Box(0, 0, 0, 0), pdf_paragraph_composition=lines[split:],
-                                           unicode="", debug_id=finder.generate_base58_id(),
-                                           layout_label=paragraph.layout_label, layout_id=paragraph.layout_id)
-                paragraph.pdf_paragraph_composition = lines[:split]
-                self.update_paragraph_data(paragraph)
-                self.update_paragraph_data(tail)
-                paragraphs.insert(index + 1, tail)
-            index += 1
-        return original(self, paragraphs, median_width)
-
-    finder.ParagraphFinder.process_independent_paragraphs = process_independent_paragraphs
+def translated_pages(input_path):
+    """Do not reflow pages consisting of numbered references when the user wants originals."""
+    import pymupdf
+    keep = []
+    with pymupdf.open(input_path) as doc:
+        for page in doc:
+            text = page.get_text()
+            lines = [s.strip() for s in text.splitlines() if s.strip() and not s.strip().isdigit()]
+            numbered = sum(bool(LIST_ENTRY.match(line)) for line in lines)
+            heading = bool(lines and re.fullmatch(r'(?:[IVX.0-9]+\s+)?(?:references|bibliography)', lines[0], re.I))
+            if ((heading and numbered >= 3 or numbered >= 7 and any(LIST_ENTRY.match(s) for s in lines[:2]))
+                    and len(re.findall(r"\b(?:19|20)\d{2}\b", text)) >= numbered // 2
+                    and not re.search(r"(?im)^\s*(?:appendix|acknowledg(?:e)?ments|supplementary)\b", text)):
+                continue
+            keep.append(str(page.number + 1))
+        return ",".join(keep) if 0 < len(keep) < len(doc) else None
 
 
 def glyph_fonts(lang_out: str):
@@ -366,7 +390,6 @@ def translate(job: dict, key: str) -> None:
     translator.probe()
     emit("progress", percent=0, stage="加载版面模型和字体")
     patch_fonts()
-    patch_reference_split()
     layout = DocLayoutModel.load_onnx()
     qps = max(1, int(job.get("qps", 8)))
     set_translate_rate_limiter(qps)
@@ -382,7 +405,9 @@ def translate(job: dict, key: str) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     pages = job.get("page_count") or 0
+    selected = translated_pages(job["input"]) if job.get("keep_references") else None
     config = TranslationConfig(
+        pages=selected,
         translator=translator, input_file=job["input"], lang_in=job["lang_in"], lang_out=job["lang_out"],
         doc_layout_model=layout, output_dir=output_dir, working_dir=work,
         no_dual=False, no_mono=not job.get("mono", False),
@@ -430,6 +455,10 @@ def translate(job: dict, key: str) -> None:
         fix_text_layer(mono_path)
         mono = str(mono_path)
     report = inspect(final, glyph_fonts(job["lang_out"]))
+    if selected:
+        translated = set(map(int, selected.split(",")))
+        report["preserved_reference_pages"] = sorted(set(range(1, report["pages"] + 1)) - translated)
+        report["untranslated_pages"] = [n for n in report["untranslated_pages"] if n in translated]
     emit("done", dual=str(final), mono=mono, seconds=round(time.time() - started), model=translator.display,
          usage=translator.usage, paragraphs={"total": stats.total, "ok": stats.ok, "fallback": stats.fallback},
          glossary_error=glossary_error, last_error=translator.last_error[:200], text_fixed=text_fixed, **report)
@@ -440,6 +469,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="ZoteroMinerU 保留排版翻译引擎（BabelDOC）")
     parser.add_argument("--job", type=Path)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--version-json", action="store_true")
     args = parser.parse_args()
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # engine.log stays readable with Chinese paths
@@ -447,7 +477,12 @@ def main() -> int:
     for noisy in ("httpx", "httpcore", "openai", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     try:
-        if args.check:
+        if args.version_json:
+            import babeldoc
+            from babeldoc import _rust_il
+            from babeldoc.format.pdf import high_level
+            emit("version", worker=WORKER_VERSION, babeldoc=babeldoc.__version__, protocol=1)
+        elif args.check:
             check()
         elif args.job:
             job = json.loads(args.job.read_text(encoding="utf-8"))

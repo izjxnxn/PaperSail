@@ -8,14 +8,15 @@ import time
 from pathlib import Path
 
 
-ACTIVE = ("queued", "upload", "parsing", "download", "build", "attach")
+ACTIVE = ("queued", "upload", "parsing", "download", "build", "attach", "export")
 CLOUD = ("upload", "parsing")
 STATES = {
     "queued": "排队中", "upload": "上传 PDF", "parsing": "云端解析",
     "download": "下载结果", "build": "生成 Markdown", "attach": "添加到 Zotero",
-    "done": "已完成", "failed": "失败，待重试",
+    "export": "保存副本", "done": "已完成", "failed": "失败，待重试",
 }
 FIELDS = {"stage", "resume_stage", "batch_id", "parts", "markdown", "md_name", "result_key",
+          "source_sha", "exported", "waits", "attach_mode",
           "pdf_key", "pdf_name", "title", "creator", "error", "progress", "attempts", "next_try"}
 
 
@@ -76,7 +77,57 @@ class Store:
                 -- OpenAlex lookups of library papers by DOI (id and reference list), shared by all collections.
                 CREATE TABLE IF NOT EXISTS scholar_cache (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS kv (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS summary_queue ON summaries(stage,next_try,created);
+                CREATE INDEX IF NOT EXISTS translation_queue ON translations(stage,next_try,created);
+                CREATE INDEX IF NOT EXISTS conversion_queue ON jobs(stage,next_try,created);
             """)
+            columns = {r["name"] for r in self.db.execute("PRAGMA table_info(jobs)")}
+            for name in ("source_sha", "exported", "attach_mode", "waits"):
+                if name not in columns:
+                    definition = "INTEGER NOT NULL DEFAULT 0" if name == "waits" else "TEXT NOT NULL DEFAULT ''"
+                    self.db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {definition}")
+        self.index_lock = threading.Lock()
+
+    def statuses(self, table: str, keys) -> dict[str, dict]:
+        """Small, scoped rows for the UI. Never decode every card, upload URL or translation report."""
+        fields = {
+            "jobs": "markdown,pdf_key,exported",
+            "summaries": "file,note_key,json_extract(meta,'$.summary_path') AS summary_path",
+            "translations": "file,json_extract(meta,'$.warnings') AS warnings",
+        }[table]
+        keys = list(keys)
+        result = {}
+        with self.lock:
+            for start in range(0, len(keys), 400):
+                batch = keys[start:start+400]
+                sql = f"SELECT key,stage,resume_stage,error,progress,result_key,updated,{fields} FROM {table} " \
+                      f"WHERE key IN ({','.join('?' for _ in batch)})"
+                for row in self.db.execute(sql, batch):
+                    entry = dict(row)
+                    if table == "translations" and entry["warnings"]:
+                        entry["warnings"] = json.loads(entry["warnings"])
+                    result[row["key"]] = entry
+        return result
+
+    def next_task(self, table: str) -> dict | None:
+        if table not in ("summaries", "translations"):
+            raise ValueError(table)
+        with self.lock:
+            row = self.db.execute(f"SELECT * FROM {table} WHERE stage IN ('queued','attach','export') AND next_try<=? "
+                                  "ORDER BY CASE stage WHEN 'queued' THEN 1 ELSE 0 END,created LIMIT 1",
+                                  (time.time(),)).fetchone()
+        if not row:
+            return None
+        job = dict(row)
+        for name in ("card", "meta"):
+            if name in job:
+                job[name] = json.loads(job[name])
+        return job
+
+    def summary_active(self, key, created):
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM summaries WHERE key=? AND created=? AND stage='queued'",
+                                   (key, created)).fetchone() is not None
 
     def update(self, key: str, **values) -> None:
         if not values.keys() <= FIELDS:
@@ -94,6 +145,16 @@ class Store:
         job["parts"] = json.loads(job["parts"] or "[]")
         job["options"] = json.loads(job["options"] or "{}")
         return job
+
+    def runnable(self, permitted):
+        with self.lock:
+            rows = self.db.execute("SELECT key,stage,next_try,created FROM jobs WHERE stage NOT IN ('done','failed')")
+            return [dict(r) for r in rows if r["key"] in permitted]
+
+    def mark_card_removed(self, key, result_key, before):
+        with self.lock, self.db:
+            return self.db.execute("UPDATE summaries SET stage='removed', updated=? WHERE key=? AND result_key=? "
+                                   "AND stage='done' AND updated<?", (time.time(), key, result_key, before)).rowcount
 
     def jobs(self) -> dict[str, dict]:
         with self.lock:
@@ -137,25 +198,34 @@ class Store:
         with self.lock, self.db:
             self.db.execute("INSERT OR REPLACE INTO selections VALUES (?,?)", (key, int(enabled)))
 
-    def retry_failed(self) -> int:
+    def retry_failed(self, table: str, keys, *, approval=None) -> set[str]:
+        if table not in ("jobs", "summaries", "translations"):
+            raise ValueError(table)
+        restored = set()
         with self.lock, self.db:
-            cursor = self.db.execute("UPDATE jobs SET stage=resume_stage,error='',attempts=0,next_try=0,updated=? "
-                                     "WHERE stage='failed'", (time.time(),))
-            summaries = self.db.execute("UPDATE summaries SET stage=resume_stage,error='',attempts=0,next_try=0,updated=? "
-                                        "WHERE stage='failed'", (time.time(),))
-            translations = self.db.execute("UPDATE translations SET stage=resume_stage,error='',attempts=0,next_try=0,"
-                                           "updated=? WHERE stage='failed'", (time.time(),))
-            return cursor.rowcount + summaries.rowcount + translations.rowcount
+            for key in keys:
+                cursor = self.db.execute(f"UPDATE {table} SET stage=resume_stage,error='',attempts=0,next_try=0,updated=? "
+                                         "WHERE key=? AND stage='failed' AND key IN "
+                                         "(SELECT key FROM selections WHERE enabled=1)", (time.time(), key))
+                if cursor.rowcount:
+                    if table in ("summaries", "translations") and approval:
+                        self.db.execute(f"UPDATE {table} SET meta=? WHERE key=? AND stage='queued'",
+                                        (json.dumps(approval), key))
+                    restored.add(key)
+        return restored
 
     # ------------------------------------------------------------------ AI summaries
-    def enqueue_summary(self, key: str, title: str, *, again: bool = False) -> bool:
+    def enqueue_summary(self, key: str, title: str, *, again: bool = False, meta=None) -> bool:
         """Queue a summary unless one is queued or running (or done, unless `again`: its card was deleted)."""
         now = time.time()
         with self.lock, self.db:
-            row = self.db.execute("SELECT stage FROM summaries WHERE key=?", (key,)).fetchone()
-            if row and (row["stage"] in ("queued", "attach") or (row["stage"] == "done" and not again)):
+            row = self.db.execute("SELECT stage,resume_stage FROM summaries WHERE key=?", (key,)).fetchone()
+            if row and row["stage"] == "failed" and row["resume_stage"] in ("attach", "export"):
                 return False
-            self.db.execute("INSERT OR REPLACE INTO summaries (key,title,created,updated) VALUES (?,?,?,?)", (key, title, now, now))
+            if row and (row["stage"] in ("queued", "attach", "export") or (row["stage"] == "done" and not again)):
+                return False
+            self.db.execute("INSERT OR REPLACE INTO summaries (key,title,created,updated,meta) VALUES (?,?,?,?,?)",
+                            (key, title, now, now, json.dumps(meta or {})))
             return True
 
     def summaries(self) -> dict[str, dict]:
@@ -192,15 +262,17 @@ class Store:
             return self.db.execute("DELETE FROM summaries WHERE stage='queued' AND key<>?", (keep,)).rowcount
 
     # ------------------------------------------------------------------ bilingual PDFs
-    def enqueue_translation(self, key: str, title: str) -> bool:
+    def enqueue_translation(self, key: str, title: str, *, meta=None) -> bool:
         """Queue a translation unless one is queued or being attached (a finished one is redone: its PDF was deleted)."""
         now = time.time()
         with self.lock, self.db:
-            row = self.db.execute("SELECT stage FROM translations WHERE key=?", (key,)).fetchone()
-            if row and row["stage"] in ("queued", "attach"):
+            row = self.db.execute("SELECT stage,resume_stage FROM translations WHERE key=?", (key,)).fetchone()
+            if row and row["stage"] == "failed" and row["resume_stage"] == "attach":
                 return False
-            self.db.execute("INSERT OR REPLACE INTO translations (key,title,created,updated) VALUES (?,?,?,?)",
-                            (key, title, now, now))
+            if row and row["stage"] in ("queued", "attach", "export"):
+                return False
+            self.db.execute("INSERT OR REPLACE INTO translations (key,title,created,updated,meta) VALUES (?,?,?,?,?)",
+                            (key, title, now, now, json.dumps(meta or {})))
             return True
 
     def translations(self) -> dict[str, dict]:

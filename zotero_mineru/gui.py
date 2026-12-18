@@ -5,27 +5,30 @@ import re
 import shutil
 import sys
 import threading
+import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGroupBox,
     QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QScrollArea,
-    QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon,
+    QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter, QSystemTrayIcon,
     QTabWidget, QTextBrowser, QTextEdit,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import __version__
+from . import __version__, updates
+from .update_ui import UpdateBox
 from .clients import file_url_to_path
 from .config import BRIDGE_TRANSLATION_PROTOCOL, Config
 from .engine import Engine
+from .design import NAME, STYLE, PaperDelegate, PaperTable, SettingsPage, app_icon, button, icon, label, panel, search_box
 from .llm import PROVIDERS
 from .markdown import page_count
 from .researcher import INDEX_MD, RESEARCH_DIR, Researcher, research_model
-from .resources import RELEASE_URL, download_worker
+from . import resources, engine_updates
 from .store import ACTIVE, Store
 from .summarizer import Summarizer
 from .translation import GLOSSARY, NO_ENGINE, TOKENS_PER_PAGE, Translator, engine_command, translation_model
@@ -35,38 +38,28 @@ class Events(QObject):
     event = Signal(str, object)
 
 
-def app_icon() -> QIcon:
-    pixmap = QPixmap(64, 64)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor("#2563eb"))
-    painter.drawRoundedRect(2, 2, 60, 60, 14, 14)
-    painter.setPen(QColor("white"))
-    painter.setFont(QFont("Segoe UI", 19, QFont.Weight.Bold))
-    painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "MD")
-    painter.end()
-    return QIcon(pixmap)
+
 
 
 HELP = """
-<h2>Zotero PDF 自动转 Markdown（MinerU）</h2>
+<h2>文舟 PaperSail · 使用指南</h2>
 <p>本工具用你自己的 MinerU API Token 调用 MinerU 云端解析服务，把 Zotero 分类中论文的 PDF 转为 Markdown，
 并作为子附件放回原论文条目。勾选的 PDF 会上传到 MinerU。</p>
 <h3>首次使用</h3>
 <ol>
 <li>打开 Zotero，在 <b>编辑 → 设置 → 高级</b> 中勾选“允许此计算机上的其他应用程序与 Zotero 通信”。</li>
-<li>在本软件 <b>设置</b> 页点击“安装/更新 Zotero 插件”，按提示在 Zotero 中安装附带的 XPI（升级本软件后也要重新安装一次）。</li>
+<li>在 <b>设置 → 关于与更新</b> 核对桥接插件版本。旧插件按提示从文件安装新版 XPI，安装后点“重新检测”。同版本无需重复安装。</li>
 <li>填写 MinerU API Token，点击“保存设置”，再点“检查 API 连接”。</li>
 <li>回到 <b>文献与任务</b>，在左侧勾选分类（可包含子分类），右侧会列出其中的论文。<b>此时不会转换任何论文。</b></li>
 <li>在右侧列表前面的方框中勾选要转换的论文（点表头“全选”可全选/全不选当前显示的论文）。</li>
-<li>点击 <b>▶ 开始转换</b> 开关，勾选的论文才开始上传 MinerU 转换；再点一次（■ 停止转换）即关闭。</li>
+<li>点击 <b>开始转换</b> 并确认，开始上传本次勾选的 PDF。点击<b>暂停转换</b>可暂停本批任务。</li>
+<li>搜索可匹配标题、作者、分类及文件名。全选及新建批量任务仅作用于当前可见论文，筛选不会暂停已开始的任务。</li>
+<li>点状态筛选框右侧的列图标可查看文件名与进度详情。点右上角的更多操作菜单可重试失败、停止总结或停止翻译。</li>
 </ol>
 <h3>转换规则</h3>
 <ul>
 <li>每篇论文只转换一个 PDF：优先原文 PDF，自动跳过“译文/双语”等翻译版本。</li>
-<li>论文默认<b>不勾选</b>；只有勾选了、并且打开了“开始转换”开关，才会转换。已有 Markdown 或没有 PDF 的论文方框为灰色。转换完成后自动取消勾选。</li>
+<li>论文默认<b>不勾选</b>。已有 Markdown 的论文仍可勾选用于总结或翻译，全部任务完成的论文不再显示勾选框。</li>
 <li><b>论文条目下已经有 Markdown 附件的，一律跳过，不会重复转换。</b></li>
 <li>文件名为 <b>MD_作者_论文名称.md</b>，作者与标题的写法与 Zotero 给 PDF 命名时一致（如“Liu 等”“Wu和Cervera”）。</li>
 <li>图片以 Base64 形式<b>内嵌在 Markdown 文件内部</b>，没有额外的图片文件夹，单个 .md 文件可以随意复制到其他地方。</li>
@@ -89,7 +82,7 @@ HELP = """
 <ul>
 <li>在 <b>设置 → AI 论文总结</b> 中选择大模型服务商（DeepSeek、通义千问、小米 MiMo、Claude、ChatGPT、Gemini、Kimi、智谱、
 硅基流动、OpenRouter、本机 Ollama 或任意 OpenAI 兼容接口），填写 API Key 和模型，点“测试连接”。</li>
-<li>勾选已有 Markdown 的论文，点 <b>生成 AI 总结</b>；也可以勾选“PDF 转换为 Markdown 后自动生成 AI 总结”。</li>
+<li>勾选已有 Markdown 的论文，点 <b>AI 总结</b>。也可勾选“PDF 转换为 Markdown 后自动生成 AI 总结”。</li>
 <li>默认 <b>精读全文</b>：整篇论文一次交给模型逐节精读并撰写卡片 → 再次阅读全文逐项核对、补全。输入和输出长度默认不限制；
 只有论文超过模型上下文长度时才自动分段精读。
 不论选哪家模型，都使用同一套内置提示词、固定的七个部分和统一的文件格式。</li>
@@ -99,7 +92,7 @@ AI 助手可以先查索引、再读总结卡片、最后只读真正相关论�
 </ul>
 <h3>保留排版翻译（双语对照 PDF）</h3>
 <ul>
-<li>勾选有原文 PDF 的论文，点 <b>生成双语 PDF</b>。生成的 <b>双语_作者_论文名称.pdf</b> 每页左边是译文、右边是原文，作为附件加入论文条目，
+<li>勾选有原文 PDF 的论文，点 <b>双语 PDF</b>。生成的 <b>双语_作者_论文名称.pdf</b> 每页左边是译文、右边是原文，作为附件加入论文条目，
 在 Zotero 中双击即可阅读、批注。</li>
 <li>翻译引擎是开源的 BabelDOC：它直接读取 PDF 中原有的文字，公式、图表、页眉页脚和超链接保持原样，只把正文段落换成译文并按原位置重新排版，
 中文字体（思源宋体/黑体）嵌入 PDF，不会出现乱码。版面识别和排版都在本机完成，只有文字发给你选择的大模型。</li>
@@ -110,7 +103,7 @@ AI 助手可以先查索引、再读总结卡片、最后只读真正相关论�
 </ul>
 <h3>研究综述与新文献追踪</h3>
 <ul>
-<li>在 <b>研究综述与追踪</b> 页勾选要综述的分类（含全部子分类），选择大模型，打开 <b>▶ 开启研究综述与追踪</b> 开关。</li>
+<li>在 <b>研究综述与追踪</b> 页勾选要综述的分类（含全部子分类），选择大模型，点击 <b>开启定期任务</b>。</li>
 <li>最底层的分类：大模型阅读其中论文的 AI 总结卡片（没有卡片的用 Zotero 摘要）和论文之间的引用关系，写出研究对象与关键词、研究地图、研究脉络、
 研究发展情况和研究进展，再回读关键论文的原文方法与结论段落核对补全；上一级分类在各子分类综述的基础上汇总整合，一直到最上一级。</li>
 <li>结果保存在输出目录的 <b>研究地图</b> 文件夹，按分类层级存放 RES_分类名.md（综述）、MAP_分类名.html（研究地图）和 TRK_分类名.md（新文献追踪），
@@ -153,29 +146,7 @@ def translation_percent(status: str) -> int | None:
     return (int(match[1]) if match[1] else 2) if match else None
 
 
-class ProgressDelegate(QStyledItemDelegate):
-    """Draws a progress bar under the cell text when the cell carries a percentage (PROGRESS_ROLE)."""
 
-    def paint(self, painter, option, index):
-        percent = index.data(PROGRESS_ROLE)
-        if percent is None:
-            return super().paint(painter, option, index)
-        option = QStyleOptionViewItem(option)
-        self.initStyleOption(option, index)
-        text, option.text = option.text, ""
-        style = option.widget.style() if option.widget else QApplication.style()
-        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, option, painter, option.widget)  # background, selection
-        painter.save()
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        bar = QRectF(option.rect.adjusted(3, 3, -3, -3))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#e2e8f0"))
-        painter.drawRoundedRect(bar, 3, 3)
-        painter.setBrush(QColor("#93c5fd"))
-        painter.drawRoundedRect(QRectF(bar.x(), bar.y(), bar.width() * max(0, min(100, percent)) / 100, bar.height()), 3, 3)
-        painter.setPen(QColor("#1e3a8a"))
-        painter.drawText(bar, Qt.AlignmentFlag.AlignCenter, text)
-        painter.restore()
 
 
 class Window(QMainWindow):
@@ -207,13 +178,14 @@ class Window(QMainWindow):
         self.selection_timer.setSingleShot(True)
         self.selection_timer.setInterval(900)
         self.selection_timer.timeout.connect(self.scan)
-        self.setWindowTitle(f"Zotero PDF 转 Markdown · MinerU  {__version__}")
+        self.setWindowTitle(f"{NAME}  {__version__}")
         self.setWindowIcon(app_icon())
-        self.resize(1320, 860)
-        self.setMinimumSize(1020, 680)
+        self.setMinimumSize(980, 610)
+        available = self.screen().availableGeometry()
+        self.resize(min(1300, available.width() - 36), min(806, available.height() - 54))
         self._build()
         self._load_settings()
-        self.engine = Engine(self.store, self.config.data, self.config.token, self.config.pairing["token"],
+        self.engine = Engine(self.store, self.conversion_settings(), self.config.token, self.config.pairing["token"],
                              self.config.work_dir, self.events.event.emit)
         self.engine.start()
         self.summarizer = Summarizer(self.store, self.config.data, self.config.llm_keys, self.config.pairing["token"],
@@ -232,35 +204,57 @@ class Window(QMainWindow):
             self.handle_event("log", self.config.load_error)
         if not self.smoke:
             QTimer.singleShot(1200, self.offer_engine_download)
+            QTimer.singleShot(5500, self.updates, self.updates.start)
+            QTimer.singleShot(7200, self.updates, self.updates.check_engine)
 
     # ------------------------------------------------------------------ layout
+
     def _build(self):
-        container = QWidget()
-        outer = QVBoxLayout(container)
-        outer.setContentsMargins(22, 18, 22, 12)
-        title = QLabel("Zotero PDF → Markdown")
-        title.setObjectName("title")
-        self.connection = QLabel("正在连接 Zotero…")
-        self.connection.setObjectName("muted")
-        header = QHBoxLayout()
-        header.addWidget(title)
-        header.addStretch()
-        header.addWidget(self.connection)
-        outer.addLayout(header)
-        description = QLabel("勾选 Zotero 分类，MinerU 自动把论文 PDF 解析为 Markdown（MD_作者_论文名称.md，图片内嵌），并放回原论文条目。")
-        description.setObjectName("muted")
-        outer.addWidget(description)
+        shell, layout = panel("shell", (0, 0, 0, 0))
+        layout.setSpacing(0)
+        nav = QFrame()
+        nav.setObjectName("nav")
+        bar = QHBoxLayout(nav)
+        bar.setContentsMargins(22, 12, 22, 12)
+        bar.setSpacing(8)
+        logo = QLabel()
+        logo.setPixmap(self.windowIcon().pixmap(38, 38))
+        bar.addWidget(logo)
+        bar.addWidget(label("文舟", "brand"))
+        bar.addWidget(label("PaperSail", "wordmark"))
+        bar.addSpacing(14)
+        line = label("", "divider")
+        line.setFixedSize(1, 22)
+        bar.addWidget(line)
+        bar.addSpacing(14)
         self.tabs = QTabWidget()
-        outer.addWidget(self.tabs, 1)
+        self.tabs.tabBar().hide()
         self.tabs.addTab(self._work_tab(), "文献与任务")
         self.tabs.addTab(self._research_tab(), "研究综述与追踪")
         self.settings_page = self._settings_tab()
         self.tabs.addTab(self.settings_page, "设置")
-        help_widget = QTextBrowser()
-        help_widget.setOpenExternalLinks(True)
-        help_widget.setHtml(HELP)
-        self.tabs.addTab(help_widget, "使用说明")
-        self.setCentralWidget(container)
+        self.tabs.addTab(self._help_tab(), "使用说明")
+        self.connection = label("正在连接 Zotero…", "connection")
+        self.connection.setMaximumWidth(260)
+        self.nav_buttons = []
+        for i, (title, glyph) in enumerate((("文献与任务", "books"), ("研究综述与追踪", "map"),
+                                            ("设置", "settings"), ("帮助", "help"))):
+            if i == 2:
+                bar.addStretch()
+                bar.addWidget(self.connection)
+                bar.addSpacing(8)
+            btn = button(title, glyph, role="navItem")
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda _, n=i: self._navigate(n))
+            bar.addWidget(btn)
+            self.nav_buttons.append(btn)
+        self.tabs.currentChanged.connect(self._navigate)
+        self._navigate(0)
+        layout.addWidget(nav)
+        layout.addWidget(self.tabs, 1)
+        self.setCentralWidget(shell)
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().addPermanentWidget(label(f"PaperSail   {__version__}"))
         self.statusBar().showMessage("就绪")
         self.resource_progress_text = QLabel()
         self.resource_progress_text.setMaximumWidth(360)
@@ -271,101 +265,144 @@ class Window(QMainWindow):
             self.statusBar().addPermanentWidget(widget)
             widget.hide()
 
-    def _work_tab(self):
-        work = QWidget()
-        layout = QVBoxLayout(work)
-        toolbar = QHBoxLayout()
-        self.scan_button = QPushButton("立即扫描")
-        self.scan_button.clicked.connect(lambda: self.scan(prompt=True))
-        self.switch = QPushButton("▶ 开始转换")
-        self.switch.setObjectName("primary")
-        self.switch.setToolTip("打开后才开始转换右侧勾选的论文；再点一次关闭")
-        self.switch.clicked.connect(self.toggle_switch)
-        retry = QPushButton("重试失败")
-        retry.clicked.connect(lambda: self.engine.command("retry"))
-        summarize = QPushButton("生成 AI 总结")
-        summarize.setToolTip("用设置中的大模型精读勾选论文的 Markdown 全文，生成 SUM_作者_论文名称.md 总结卡片")
-        summarize.clicked.connect(self.generate_summaries)
-        cancel = QPushButton("停止 AI 总结")
-        cancel.setToolTip("取消排队中的 AI 总结，也可以连同正在阅读的一篇一起停止（会先确认，确认后立即生效）")
-        cancel.clicked.connect(self.stop_summaries)
-        translate = QPushButton("生成双语 PDF")
-        translate.setToolTip("用设置中的大模型翻译勾选论文的 PDF，生成保留原排版的双语对照 PDF（左译文、右原文）并加入论文条目")
-        translate.clicked.connect(self.generate_translations)
-        stop_translate = QPushButton("停止翻译")
-        stop_translate.setToolTip("停止正在翻译的论文并取消排队中的翻译")
-        stop_translate.clicked.connect(lambda: self.translator.command("cancel"))
-        for widget in (self.scan_button, self.switch, retry, summarize, cancel, translate, stop_translate):
-            toolbar.addWidget(widget)
-        toolbar.addStretch()
-        self.monitor_label = QLabel("转换开关：关闭")
-        self.monitor_label.setObjectName("monitor")
-        toolbar.addWidget(self.monitor_label)
-        layout.addLayout(toolbar)
 
+    def _navigate(self, index):
+        if self.tabs.currentIndex() != index:
+            self.tabs.setCurrentIndex(index)
+        for n, btn in enumerate(self.nav_buttons):
+            btn.setChecked(n == index)
+
+    def _help_tab(self):
+        page, layout = panel("workspace", (20, 18, 20, 0))
+        row = QHBoxLayout()
+        side, toc = panel("side")
+        side.setFixedWidth(228)
+        toc.addWidget(label("使用指南", "sideTitle"))
+        view = QTextBrowser()
+        view.setObjectName("help")
+        view.setOpenExternalLinks(True)
+        markup = HELP
+        headings = re.findall(r"<h3>(.*?)</h3>", HELP)
+        for n, title in enumerate(headings):
+            markup = markup.replace(f"<h3>{title}</h3>", f'<h3><a name="s{n}"></a>{title}</h3>')
+            jump = button(("快速开始", "转换规则", "保存与同步", "批次与暂停", "AI 论文总结",
+                           "双语 PDF", "研究综述与追踪", "Zotero MCP")[n],
+                          ("play", "file", "folder", "pause", "summary", "translate", "map", "link")[n],
+                          lambda _, i=n: view.scrollToAnchor(f"s{i}"), "sideItem")
+            toc.addWidget(jump)
+        toc.addStretch()
+        view.document().setDefaultStyleSheet("h2 {color:#143a42;font-size:23px} h3 {color:#08776e;margin-top:24px;font-size:17px} li,p {line-height:165%;margin-bottom:5px}")
+        view.setHtml(markup)
+        row.setSpacing(16)
+        row.addWidget(side)
+        row.addWidget(view, 1)
+        layout.addLayout(row)
+        return page
+
+    def _work_tab(self):
+        work, layout = panel("workspace", (18, 18, 18, 0))
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        left = QWidget()
-        ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 8, 0)
-        ll.addWidget(QLabel("① 选择分类（只显示论文，不会自动转换）"))
-        self.filter = QLineEdit()
-        self.filter.setPlaceholderText("搜索分类名称")
-        self.filter.textChanged.connect(self.filter_tree)
+        splitter.setHandleWidth(16)
+        splitter.setChildrenCollapsible(False)
+        left, ll = panel("side", (13, 14, 13, 16))
+        left.setMinimumWidth(193)
+        head = QHBoxLayout()
+        head.addWidget(label("文献分类", "sideTitle"))
+        head.addStretch()
+        self.scan_button = button("", "refresh", lambda: self.scan(prompt=True), "flat", "立即扫描")
+        head.addWidget(self.scan_button)
+        ll.addLayout(head)
+        self.filter = search_box("搜索分类", self.filter_tree)
         ll.addWidget(self.filter)
         self.tree = QTreeWidget()
+        self.tree.setObjectName("folders")
         self.tree.setHeaderHidden(True)
+        self.tree.setIndentation(14)
         self.tree.itemChanged.connect(self.tree_changed)
         ll.addWidget(self.tree, 1)
         self.include_sub = QCheckBox("包含子分类")
         self.include_sub.toggled.connect(self.selection_changed)
         ll.addWidget(self.include_sub)
         splitter.addWidget(left)
-
-        right = QWidget()
-        rl = QVBoxLayout(right)
-        rl.setContentsMargins(6, 0, 0, 0)
+        right, rl = panel("panel", (19, 17, 19, 8))
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(label("文献列表", "section"))
+        self.total_label = label("0", "count")
+        self.total_label.setFixedHeight(23)
+        toolbar.addWidget(self.total_label)
+        toolbar.addStretch()
+        self.summary_btn = button("AI 总结", "summary", self.generate_summaries,
+                                  hint="生成 AI 总结 · 阅读勾选论文的 Markdown 全文")
+        self.translate_btn = button("双语 PDF", "translate", self.generate_translations,
+                                    hint="生成双语 PDF · 保留原文排版")
+        self.switch = button("开始转换", "play", self.toggle_switch, "primary",
+                             "开始或暂停勾选论文的 PDF 转 Markdown 任务")
+        self.more = button("", "more", role="iconOnly", hint="更多操作，包含重试和停止任务")
+        actions = QMenu(self.more)
+        actions.addAction(icon("refresh"), "重试失败…", self.retry_selected)
+        actions.addAction(icon("stop"), "停止 AI 总结…", self.stop_summaries)
+        actions.addAction(icon("stop"), "停止翻译", lambda: self.translator.command("cancel"))
+        actions.addSeparator()
+        actions.addAction(icon("file"), "打开 Markdown", self.open_markdown)
+        actions.addAction(icon("export"), "在 Zotero 中显示", self.show_in_zotero)
+        actions.addAction(icon("trash", "#b4453b"), "删除选中项…", self.delete_selected)
+        self.more.setMenu(actions)
+        for widget in (self.summary_btn, self.translate_btn, self.switch, self.more):
+            toolbar.addWidget(widget)
+        rl.addLayout(toolbar)
         options = QHBoxLayout()
-        options.addWidget(QLabel("② 勾选论文，再打开“开始转换”开关，或点“生成 AI 总结”“生成双语 PDF”"))
-        options.addStretch()
-        options.addWidget(QLabel("显示"))
+        self.paper_search = search_box("搜索论文、作者或文件名", self.apply_row_filter)
+        self.paper_search.setMaximumWidth(360)
+        self.paper_search.setMinimumWidth(175)
+        options.addWidget(self.paper_search, 2)
+        options.addStretch(1)
+        self.selected_label = label("已勾选 0 篇")
+        options.addWidget(self.selected_label)
+        options.addSpacing(5)
         self.status_filter = QComboBox()
-        for label, _ in STATUS_FILTERS:
-            self.status_filter.addItem(label)
+        self.status_filter.setAccessibleName("筛选论文状态")
+        for title, _ in STATUS_FILTERS:
+            self.status_filter.addItem(title)
+        self.status_filter.setMaximumWidth(165)
         self.status_filter.currentIndexChanged.connect(self.apply_row_filter)
         options.addWidget(self.status_filter)
-        open_md = QPushButton("打开 Markdown")
-        open_md.clicked.connect(self.open_markdown)
-        options.addWidget(open_md)
-        show_zotero = QPushButton("在 Zotero 中显示")
-        show_zotero.clicked.connect(self.show_in_zotero)
-        options.addWidget(show_zotero)
-        delete = QPushButton("删除选中项")
-        delete.setToolTip("展开论文后选中其中的 PDF、Markdown、AI 总结卡片或笔记，移入 Zotero 回收站")
-        delete.clicked.connect(self.delete_selected)
-        options.addWidget(delete)
+        self.column_button = button("", "columns", role="iconOnly", hint="选择显示的列")
+        options.addWidget(self.column_button)
         rl.addLayout(options)
-        self.table = QTreeWidget()
+        self.table = PaperTable()
+        self.table.setObjectName("papers")
         self.table.setColumnCount(10)
         self.table.setHeaderLabels(["全选", "论文标题", "作者", "所属分类", "PDF", "Markdown 文件", "AI 总结", "双语 PDF",
-                                    "状态", "进度／说明"])
+                                    "转换状态", "进度与说明"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.setUniformRowHeights(True)
+        self.table.setUniformRowHeights(False)
+        self.table.setIndentation(17)
         self.table.setExpandsOnDoubleClick(False)
         header = self.table.header()
         header.setStretchLastSection(False)
+        header.setMinimumSectionSize(58)
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.moveSection(8, 6)
         header.setSectionsClickable(True)
         header.sectionClicked.connect(self.header_clicked)
         self.table.headerItem().setToolTip(0, "点击“全选”勾选/取消当前显示的全部论文；点论文左侧箭头展开其中的 PDF、Markdown、总结和笔记")
-        for index, width in enumerate((78, 240, 90, 90, 120, 150, 110, 110, 100, 200)):
-            self.table.setColumnWidth(index, width)
-        self.progress_delegate = ProgressDelegate(self.table)
-        for column in (SUMMARY_COLUMN, TRANSLATION_COLUMN):
-            self.table.setItemDelegateForColumn(column, self.progress_delegate)
+        for index, width in enumerate((62, 250, 100, 110, 165, 165, 112, 113, 140, 220)):
+            if index != 1:
+                self.table.setColumnWidth(index, width)
+                self.table.headerItem().setTextAlignment(index, Qt.AlignmentFlag.AlignCenter)
+        columns = QMenu(self.column_button)
+        for col in (2, 3, 4, 5, 6, 7, 8, 9):
+            action = columns.addAction(self.table.headerItem().text(col))
+            action.setCheckable(True)
+            action.setChecked(col in (6, 7, 8))
+            self.table.setColumnHidden(col, not action.isChecked())
+            action.toggled.connect(lambda checked, n=col: self._toggle_column(n, checked))
+        self.column_button.setMenu(columns)
+        self.progress_delegate = PaperDelegate(self.table)
+        self.table.setItemDelegate(self.progress_delegate)
         # The model says nothing while it writes, so the bar of the paper being summarised moves with the clock.
         self.progress_timer = QTimer(self)
         self.progress_timer.setInterval(1000)
@@ -378,89 +415,100 @@ class Window(QMainWindow):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self.item_menu)
         rl.addWidget(self.table, 1)
-        self.summary = QLabel("在左侧勾选分类后，这里会列出其中的论文。")
-        rl.addWidget(self.summary)
-        splitter.addWidget(right)
-        splitter.setSizes([290, 960])
-        layout.addWidget(splitter, 1)
+        footer = QHBoxLayout()
+        self.monitor_label = label("转换未开启", "monitor")
+        self.summary = label("")
         self.logs = QTextEdit()
+        self.logs.setObjectName("logs")
         self.logs.setReadOnly(True)
         self.logs.document().setMaximumBlockCount(500)
-        self.logs.setMaximumHeight(120)
-        self.logs.setPlaceholderText("运行日志")
-        layout.addWidget(self.logs)
+        self.logs.setMaximumHeight(128)
+        self.logs.setPlaceholderText("暂无运行记录")
+        self.logs.hide()
+        self.log_button = button("运行日志", "log", role="flat")
+        self.log_button.setCheckable(True)
+        self.log_button.toggled.connect(self.logs.setVisible)
+        footer.addWidget(self.monitor_label)
+        footer.addSpacing(8)
+        footer.addWidget(self.summary, 1)
+        footer.addWidget(self.log_button)
+        rl.addLayout(footer)
+        rl.addWidget(self.logs)
+        splitter.addWidget(right)
+        splitter.setSizes([248, 1020])
+        splitter.setStretchFactor(1, 1)
+        layout.addWidget(splitter, 1)
         return work
 
     def _research_tab(self):
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        bar = QHBoxLayout()
-        self.research_switch = QPushButton("▶ 开启研究综述与追踪")
-        self.research_switch.setObjectName("primary")
-        self.research_switch.setToolTip("打开后立即为勾选的分类生成研究综述并追踪新文献，之后按设置的周期自动执行；再点一次关闭")
-        self.research_switch.clicked.connect(self.toggle_research)
-        review_now = QPushButton("立即更新综述")
-        review_now.setToolTip("检查勾选分类的论文和总结卡片，有变化的分类（及其上级）重新综述")
-        review_now.clicked.connect(lambda: self.request_estimate("review"))
-        track_now = QPushButton("立即追踪新文献")
-        track_now.clicked.connect(self.track_now)
-        stop = QPushButton("停止")
-        stop.setToolTip("当前一次大模型调用结束后停止；已完成的分类会保留")
-        stop.clicked.connect(lambda: self.researcher.cancel())
-        open_folder = QPushButton("打开研究地图文件夹")
-        open_folder.clicked.connect(lambda: self.open_research_file(""))
-        open_index = QPushButton("打开总索引")
-        open_index.clicked.connect(lambda: self.open_research_file(INDEX_MD))
-        for widget in (self.research_switch, review_now, track_now, stop, open_folder, open_index):
-            bar.addWidget(widget)
-        bar.addStretch()
-        self.research_state = QLabel("研究综述与追踪：关闭")
-        self.research_state.setObjectName("monitor")
-        bar.addWidget(self.research_state)
-        layout.addLayout(bar)
-
+        page, layout = panel("workspace", (18, 18, 18, 0))
         splitter = QSplitter(Qt.Orientation.Horizontal)
-        left = QWidget()
-        ll = QVBoxLayout(left)
-        ll.setContentsMargins(0, 0, 8, 0)
-        ll.addWidget(QLabel("① 勾选要综述的分类（含其全部子分类）"))
+        splitter.setHandleWidth(16)
+        splitter.setChildrenCollapsible(False)
+        left, ll = panel("side", (13, 18, 13, 16))
+        ll.addWidget(label("研究范围", "sideTitle"))
+        ll.addWidget(label("勾选分类将包含其子分类"))
         self.research_tree = QTreeWidget()
+        self.research_tree.setObjectName("folders")
         self.research_tree.setHeaderHidden(True)
+        self.research_tree.setIndentation(15)
         self.research_tree.itemChanged.connect(self.research_roots_changed)
         ll.addWidget(self.research_tree, 1)
+        ll.addWidget(button("研究地图文件夹", "folder", lambda: self.open_research_file("")))
+        ll.addWidget(button("打开总索引", "file", lambda: self.open_research_file(INDEX_MD)))
         splitter.addWidget(left)
-
         right = QSplitter(Qt.Orientation.Vertical)
+        right.setHandleWidth(12)
+        top, top_layout = panel()
+        bar = QHBoxLayout()
+        bar.addWidget(label("研究地图", "section"))
+        bar.addStretch()
+        bar.addWidget(button("更新综述", "refresh", lambda: self.request_estimate("review")))
+        bar.addWidget(button("追踪新文献", "search", self.track_now))
+        bar.addWidget(button("停止", "stop", lambda: self.researcher.cancel(), hint="当前请求结束后停止"))
+        self.research_switch = QPushButton("开启定期任务")
+        self.research_switch.setObjectName("primary")
+        self.research_switch.setToolTip("为勾选的分类生成综述，并按设置的周期执行")
+        self.research_switch.clicked.connect(self.toggle_research)
+        bar.addWidget(self.research_switch)
+        top_layout.addLayout(bar)
+        self.research_state = label("研究综述与追踪已关闭", "monitor")
+        top_layout.addWidget(self.research_state)
         self.research_table = QTreeWidget()
         self.research_table.setColumnCount(7)
-        self.research_table.setHeaderLabels(["分类", "论文", "资料（卡片/摘要/题录）", "综述", "生成时间", "新文献", "说明"])
-        self.research_table.setAlternatingRowColors(True)
+        self.research_table.setHeaderLabels(["分类", "论文", "卡片 / 摘要 / 题录", "综述", "生成时间", "新文献", "说明"])
         self.research_table.setUniformRowHeights(True)
-        for index, width in enumerate((260, 56, 150, 80, 130, 110, 300)):
+        for index, width in enumerate((180, 58, 135, 85, 135, 102, 120)):
             self.research_table.setColumnWidth(index, width)
         self.research_table.itemDoubleClicked.connect(lambda item, _c: self.open_research_row(item, "review"))
         self.research_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.research_table.customContextMenuRequested.connect(self.research_menu)
-        right.addWidget(self.research_table)
+        top_layout.addWidget(self.research_table, 1)
+        self.research_progress = label("勾选分类后可更新综述。双击分类打开报告。")
+        self.research_progress.setWordWrap(True)
+        top_layout.addWidget(self.research_progress)
+        right.addWidget(top)
         settings_scroll = QScrollArea()
         settings_scroll.setWidgetResizable(True)
         settings_scroll.setFrameShape(QFrame.Shape.NoFrame)
         settings_scroll.setWidget(self._research_settings())
         right.addWidget(settings_scroll)
-        right.setSizes([380, 300])
+        right.setSizes([370, 310])
         splitter.addWidget(right)
-        splitter.setSizes([290, 960])
+        splitter.setSizes([248, 1020])
+        splitter.setStretchFactor(1, 1)
         layout.addWidget(splitter, 1)
-        self.research_progress = QLabel("勾选分类并打开开关后，这里显示各分类的综述和追踪情况。双击分类打开它的研究综述。")
-        self.research_progress.setObjectName("muted")
-        self.research_progress.setWordWrap(True)
-        layout.addWidget(self.research_progress)
         return page
+
+
+
 
     def _research_settings(self):
         group = QGroupBox("综述与追踪设置")
         group.setObjectName("researchSettings")
         form = QFormLayout(group)
+        form.setVerticalSpacing(11)
+        form.setHorizontalSpacing(14)
         self.research_provider = QComboBox()
         self.research_provider.addItem("与 AI 总结相同", "")
         for key, (label, *_rest) in PROVIDERS.items():
@@ -491,7 +539,7 @@ class Window(QMainWindow):
         form.addRow("回读关键论文原文", self.research_reread)
         self.research_html = QCheckBox("同时生成可交互的研究地图网页（MAP_分类名.html：论文时间轴、引用关系和子方向）")
         form.addRow(self.research_html)
-        self.tracking_enabled = QCheckBox("追踪新发表的相关论文（Semantic Scholar、OpenAlex，免费）")
+        self.tracking_enabled = QCheckBox("追踪新发表的相关论文（Semantic Scholar、OpenAlex）")
         form.addRow(self.tracking_enabled)
         self.tracking_interval = QSpinBox()
         self.tracking_interval.setRange(1, 90)
@@ -552,7 +600,8 @@ class Window(QMainWindow):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         sl = QVBoxLayout(settings)
-        sl.setContentsMargins(24, 16, 24, 16)
+        sl.setContentsMargins(0, 0, 6, 0)
+        sl.setSpacing(14)
         cloud = QGroupBox("MinerU 云端解析")
         form = QFormLayout(cloud)
         self.token = QLineEdit()
@@ -574,9 +623,9 @@ class Window(QMainWindow):
         self.model.addItem("Pipeline 传统模型", "pipeline")
         form.addRow("解析模型", self.model)
         self.language = QComboBox()
-        for label, value in (("中文 / 英文混合（ch）", "ch"), ("英文（en）", "en"), ("繁体中文（chinese_cht）", "chinese_cht"),
+        for display, value in (("中文 / 英文混合（ch）", "ch"), ("英文（en）", "en"), ("繁体中文（chinese_cht）", "chinese_cht"),
                              ("日文（japan）", "japan"), ("韩文（korean）", "korean"), ("拉丁语系（latin）", "latin")):
-            self.language.addItem(label, value)
+            self.language.addItem(display, value)
         form.addRow("文档语言", self.language)
         flags = QHBoxLayout()
         self.ocr = QCheckBox("强制 OCR（扫描版 PDF）")
@@ -616,8 +665,9 @@ class Window(QMainWindow):
         hint.setObjectName("muted")
         sf.addRow(hint)
         sl.addWidget(saving)
-        sl.addWidget(self._ai_group())
-        sl.addWidget(self._translate_group())
+        ai, translate = self._ai_group(), self._translate_group()
+        sl.addWidget(ai)
+        sl.addWidget(translate)
 
         local = QGroupBox("Zotero 连接")
         lf = QFormLayout(local)
@@ -640,23 +690,54 @@ class Window(QMainWindow):
         install_row.addStretch()
         lf.addRow("桥接插件", install_row)
         sl.addWidget(local)
+        self.updates = UpdateBox(self)
+        sl.addWidget(self.updates)
 
-        controls = QHBoxLayout()
-        save = QPushButton("保存设置")
-        save.setObjectName("primary")
-        save.clicked.connect(lambda: self.save_settings(feedback=True))
-        refresh = QPushButton("刷新 Zotero 连接")
-        refresh.clicked.connect(self.scan)
-        controls.addWidget(save)
-        controls.addWidget(refresh)
-        controls.addStretch()
-        sl.addLayout(controls)
-        self.settings_message = QLabel("")
-        self.settings_message.setWordWrap(True)
-        sl.addWidget(self.settings_message)
         sl.addStretch()
         scroll.setWidget(settings)
-        return scroll
+        page = SettingsPage()
+        page.scroll = scroll
+        row = QHBoxLayout(page)
+        row.setContentsMargins(18, 18, 12, 0)
+        row.setSpacing(16)
+        side, toc = panel("side", (14, 18, 14, 16))
+        side.setFixedWidth(218)
+        toc.addWidget(label("偏好设置", "section"))
+        groups = [cloud, saving, ai, translate, local, self.updates]
+        self.settings_links = []
+        for group, name, glyph in zip(groups, ("云端解析", "文件保存", "AI 论文总结", "双语翻译", "Zotero 连接", "关于与更新"),
+                                      ("cloud", "folder", "summary", "translate", "link", "refresh")):
+            group.layout().setVerticalSpacing(12)
+            group.layout().setHorizontalSpacing(18)
+            for nested in group.findChildren(QHBoxLayout):
+                nested.setSpacing(9)
+            jump = button(name, glyph, role="sideItem")
+            jump.setCheckable(True)
+            jump.clicked.connect(lambda _, g=group: scroll.verticalScrollBar().setValue(g.y()))
+            self.settings_links.append(jump)
+            toc.addWidget(jump)
+        def highlight(value):
+            bar = scroll.verticalScrollBar()
+            active = len(groups)-1 if bar.maximum() and value == bar.maximum() else max(
+                (i for i,g in enumerate(groups) if g.y() <= value + 14), default=0)
+            for i, b in enumerate(self.settings_links):
+                b.setChecked(i == active)
+        scroll.verticalScrollBar().valueChanged.connect(highlight)
+        self.settings_links[0].setChecked(True)
+        def select_link(chosen):
+            for link in self.settings_links:
+                link.setChecked(link is chosen)
+        for link in self.settings_links:
+            link.clicked.connect(lambda _, current=link: select_link(current))
+        toc.addStretch()
+        self.settings_message = label("")
+        self.settings_message.setWordWrap(True)
+        toc.addWidget(self.settings_message)
+        toc.addWidget(button("刷新 Zotero 连接", "refresh", self.scan))
+        toc.addWidget(button("保存设置", "save", lambda: self.save_settings(feedback=True), "primary"))
+        row.addWidget(side)
+        row.addWidget(scroll, 1)
+        return page
 
     def _ai_group(self):
         group = QGroupBox("AI 论文总结（大语言模型 API）")
@@ -737,8 +818,7 @@ class Window(QMainWindow):
         self.summary_note = QCheckBox("同时把总结添加为 Zotero 笔记（在 Zotero 中直接查看，可被搜索和 zotero-mcp 读取）")
         form.addRow(self.summary_auto)
         form.addRow(self.summary_note)
-        self.summary_vision = QCheckBox("总结时让模型看论文中的图片（需支持看图的模型，如 qwen3-vl-plus、GPT、Claude、Gemini、glm-4.5v；"
-                                        "DeepSeek 等只读文字的模型会自动改为只读文字）")
+        self.summary_vision = QCheckBox("把论文图片一并发给支持视觉的模型，可能增加费用")
         self.summary_vision.setToolTip("图片按顺序编号为 [图 N] 与正文对应，缩小到长边 1024 像素后随全文发送；图标、logo 等小图自动跳过。"
                                        "看图会增加输入 token（每张图约 1000 tokens 左右，视模型而定）")
         self.vision_max = QSpinBox()
@@ -809,8 +889,8 @@ class Window(QMainWindow):
         self.translate_engine_label.setWordWrap(True)
         self.translate_engine_label.setObjectName("muted")
         engine_row = QHBoxLayout()
-        self.download_engine_button = QPushButton("下载翻译资源包")
-        self.download_engine_button.setToolTip("从 GitHub 下载 BabelDocWorker，校验后自动解压配置，无需管理员权限")
+        self.download_engine_button = QPushButton("安装或更新引擎")
+        self.download_engine_button.setToolTip("优先使用随包引擎，独立更新与回退见关于与更新")
         self.download_engine_button.clicked.connect(self.install_engine)
         engine_row.addWidget(self.download_engine_button)
         engine_row.addWidget(check)
@@ -850,40 +930,82 @@ class Window(QMainWindow):
     def offer_engine_download(self):
         if engine_command() or (self._engine_installer and self._engine_installer.is_alive()):
             return
-        answer = QMessageBox.question(self, "下载翻译资源包", "保留排版翻译需要 BabelDocWorker 资源包（约 175 MB）。\n"
-            "现在从 GitHub 下载并自动解压配置吗？安装成功后不再弹出此提示。\n\n"
-            "也可以稍后在“设置 → 保留排版翻译”点击“下载翻译资源包”。\n"
+        if self.config.data["check_engine_updates"] and self.config.data["auto_install_engine"]:
+            self.updates.auto_engine()
+            return
+        answer = QMessageBox.question(self, "启用翻译引擎", "保留排版翻译需要 BabelDocWorker。\n"
+            "现在校验并启用随包引擎吗？也可以稍后在「关于与更新」中安装。\n"
             "首次检查或使用引擎时，还会由 BabelDOC 下载版面模型和字体（约 300 MB）。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
         if answer == QMessageBox.StandardButton.Yes:
             self.install_engine()
 
-    def install_engine(self):
+    def reuse_engine(self):
+        selected, _ = QFileDialog.getOpenFileName(self, "选择已知版本的引擎资源包", "", "BabelDocWorker (*.zip)")
+        if selected:
+            archive = Path(selected)
+            if archive.name == "BabelDocWorker-2.8.4-Windows-x64.zip":
+                if QMessageBox.question(self, "旧版引擎", "此旧版缺少新版 PDF 安全修复。仍使用旧版？",
+                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
+                pkg = engine_updates.Package(resources.LEGACY_VERSION, "0.6.4", resources.LEGACY_SHA256,
+                                             archive.stat().st_size, local=archive)
+            elif archive.name == resources.WORKER_ARCHIVE:
+                pkg = engine_updates.bundled(archive.parent)
+            else:
+                QMessageBox.warning(self, "无法校验", "请选择随包或已知旧版 ZIP。其他新版请通过检查引擎获取。")
+                return
+            self.install_engine(package=pkg)
+
+    def install_engine(self, *, package=None, rollback=False, automatic=False):
         if self._engine_installer and self._engine_installer.is_alive():
             return
-        if engine_command():
-            self.translate_engine_label.setText("翻译引擎已安装，可以直接生成双语 PDF。")
+        if os.environ.get("MINERU_ZOTERO_TRANSLATOR"):
+            self.translate_engine_label.setText("已配置外部引擎，跳过自动管理。")
             return
+        def busy():
+            if self.translator.process or not self.translator.commands.empty():
+                return True
+            with self.store.lock:
+                return self.store.db.execute("SELECT 1 FROM translations WHERE stage NOT IN ('done','failed') LIMIT 1").fetchone() is not None
+        if busy():
+            self.statusBar().showMessage("请等待翻译任务完成后再切换引擎。", 10000)
+            return
+        pkg = package or self.updates.candidate
+        if not rollback and not pkg.size:
+            self.updates.check_engine(True)
+            self.statusBar().showMessage("请在「关于与更新」中检查版本或导入资源包。", 10000)
+            return
+        self._engine_install_cancel.clear()
+        self.updates.engine_controls(True)
         self.download_engine_button.setEnabled(False)
-        self.handle_event("engine_download", {"text": "正在准备下载翻译资源包…", "percent": None})
+        self.handle_event("engine_download", {"text": "正在检查引擎文件…", "percent": None})
 
         def run():
             try:
-                download_worker(self.config.home, lambda text: self.events.event.emit("engine_download", text),
-                                self._engine_install_cancel)
-                self.events.event.emit("engine_download_done", {"ok": True,
-                    "text": "BabelDocWorker 翻译资源包已下载成功，并已自动解压和配置成功。\n"
-                            "首次检查或翻译时，还可能需要下载版面模型和字体。"})
+                def progress(data):
+                    self.events.event.emit("engine_download", data)
+                if rollback:
+                    engine_updates.rollback(self.config.home, self._engine_install_cancel, busy)
+                else:
+                    engine_updates.install(self.config.home, pkg, self._engine_install_cancel, progress, busy=busy)
+                version = engine_updates.current(self.config.home)
+                self.events.event.emit("engine_download_done", {"ok": True, "automatic": automatic,
+                    "text": f"已切换至 BabelDocWorker {version}。首次使用可能需要下载模型和字体。"})
             except Exception as error:
-                self.events.event.emit("engine_download_done", {"ok": False, "text": f"资源包安装未完成：{error}\n"
-                    f"可重试下载，或从 {RELEASE_URL} 下载 ZIP，将 BabelDocWorker 文件夹解压到 EXE 旁。"})
+                self.events.event.emit("engine_download_done", {"ok": False, "automatic": automatic,
+                    "text": f"引擎切换未完成：{str(error)[:160]}"})
 
         self._engine_installer = threading.Thread(target=run, name="translation-engine-installer", daemon=True)
         self._engine_installer.start()
 
     def generate_translations(self):
+        if self._engine_installer and self._engine_installer.is_alive():
+            self.statusBar().showMessage("正在切换翻译引擎，请稍候。", 10000)
+            return
         rows = [r for r in self.checked_rows() if r.get("original_pdf") and not r.get("translations")
-                and r.get("translation_status", "未翻译") in ("未翻译", "失败，待重试")]
+                and r.get("translation_status", "未翻译") == "未翻译"]
         if not rows:
             QMessageBox.information(self, "生成双语 PDF", "请先在列表前面的方框中勾选有原文 PDF、还没有双语 PDF 的论文。")
             return
@@ -944,7 +1066,8 @@ class Window(QMainWindow):
     def generate_summaries(self):
         busy = ("排队中", "等待中", "等待重试", "待更新插件", "添加到 Zotero")
         rows = [r for r in self.checked_rows()
-                if r["markdowns"] and not r.get("summaries") and r.get("summary_status") not in busy]
+                if r["markdowns"] and not r.get("summaries") and r.get("summary_status") not in busy
+                and "summaries" not in r.get("failed_tasks", {})]
         if not rows:
             QMessageBox.information(self, "生成 AI 总结", "请先在列表前面的方框中勾选已有 Markdown、还没有 AI 总结的论文。")
             return
@@ -1002,7 +1125,7 @@ class Window(QMainWindow):
         return next((value for button, value in choices if box.clickedButton() == button), "")
 
     def _link(self, title, url):
-        label = QLabel(f'<a href="{url}">{title}</a>')
+        label = QLabel(f'<a style="color:#087d76" href="{url}">{title}</a>')
         label.setOpenExternalLinks(True)
         return label
 
@@ -1076,6 +1199,10 @@ class Window(QMainWindow):
             walk(self.tree.topLevelItem(n))
         return selected
 
+    def conversion_settings(self):
+        provider = self.config.data["llm_provider"]
+        return dict(self.config.data, summary_ready=bool(self.config.llm_keys.get(provider)) or provider == "ollama")
+
     def save_settings(self, *, feedback=False):
         try:
             output = Path(self.output.text().strip()).expanduser()
@@ -1102,6 +1229,9 @@ class Window(QMainWindow):
                 "translate_keep_refs": self.translate_refs.currentData() == "keep",
                 "translate_auto_terms": self.translate_terms.isChecked(), "translate_mono": self.translate_mono.isChecked()})
             self.config.data.update({
+                "check_updates": self.updates.auto.isChecked(), "download_updates": self.updates.fetch.isChecked(),
+                "check_engine_updates": self.updates.engine_auto.isChecked(),
+                "auto_install_engine": self.updates.engine_apply.isChecked(),
                 "output_root": str(output.resolve()),
                 "collections": self.selected_collections() if self.tree.topLevelItemCount() else self.config.data["collections"],
                 "include_subcollections": self.include_sub.isChecked(),
@@ -1123,7 +1253,7 @@ class Window(QMainWindow):
                 "tracking_budget": self.tracking_budget.value(), "tracking_min_score": self.tracking_score.value()})
             self.config.save()
             if hasattr(self, "engine"):
-                self.engine.command("configure", (self.config.data, self.config.token))
+                self.engine.command("configure", (self.conversion_settings(), self.config.token))
             if hasattr(self, "summarizer"):
                 self.summarizer.command("configure", (self.config.data, self.config.llm_keys))
             if hasattr(self, "researcher"):
@@ -1153,18 +1283,35 @@ class Window(QMainWindow):
         if self.save_settings():
             self.engine.command("scan")
 
+    def _toggle_column(self, column, visible):
+        self.table.setColumnHidden(column, not visible)
+        header = self.table.header()
+        extra = any(not self.table.isColumnHidden(col) for col in (2, 3, 4, 5, 9))
+        mode = QHeaderView.ResizeMode.Interactive if extra else QHeaderView.ResizeMode.Stretch
+        if header.sectionResizeMode(1) != mode:
+            header.setSectionResizeMode(1, mode)
+            if extra:
+                self.table.setColumnWidth(1, max(250, self.table.columnWidth(1)))
+
     def offer_conversion(self):
         """After the user returns to a collection, ask whether to convert papers that still have no Markdown."""
         if self._watching or self.smoke or not self.config.token:
             return
-        papers = [r for r in self._rows if r["pdf_key"] and not r["markdowns"] and r["status"] in ("未勾选", "已勾选")]
+        papers = [r for item, r in zip(self._paper_items(), self._rows) if not item.isHidden()
+                  and r["pdf_key"] and not r["markdowns"] and r["status"] in ("未勾选", "已勾选")]
         if not papers:
             return
-        names = "\n".join("· " + r["title"][:60] for r in papers[:8]) + (f"\n…… 等共 {len(papers)} 篇" if len(papers) > 8 else "")
+        names = "\n".join(f"· {r['title'][:60]}  {r['pdf_name']}" for r in papers[:8])
+        if len(papers) > 8:
+            names += f"\n…… 等共 {len(papers)} 篇，可展开详细信息核对全部文件。"
+        if self.summary_auto.isChecked():
+            names += "\n自动总结已开启，将向配置的模型发送正文，可能产生费用。"
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("发现新增或未转换的论文 PDF")
-        box.setText(f"当前分类中有 {len(papers)} 篇论文的 PDF 还没有转换为 Markdown：")
+        if len(papers) > 8:
+            box.setDetailedText("\n".join(r["pdf_name"] for r in papers))
+        box.setText(f"当前列表中有 {len(papers)} 篇论文的 PDF 还没有转换为 Markdown。")
         box.setInformativeText(names + "\n\n是否勾选这些论文并开启转换？全部转换完成后开关会自动关闭。")
         confirm = box.addButton("确认开启转换（推荐）", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("暂不转换", QMessageBox.ButtonRole.RejectRole)
@@ -1175,7 +1322,30 @@ class Window(QMainWindow):
             for row in papers:
                 row["selected"] = True
             self.engine.command("choice", (keys, True))
-            self.engine.command("start")
+            self.engine.command("start", keys)
+
+    def retry_selected(self):
+        rows = self.checked_rows()
+        tasks = [(table, label, [r for r in rows if table in r.get("failed_tasks", {})])
+                 for table, label in (("jobs", "转换"), ("summaries", "AI 总结"), ("translations", "翻译"))]
+        if not any(group for _, _, group in tasks):
+            QMessageBox.information(self, "重试失败", "请先在当前分类勾选要恢复的失败论文。")
+            return
+        if not self.save_settings():
+            return
+        for table, label, group in tasks:
+            if not group:
+                continue
+            stages = {"queued": "重新上传 PDF" if table == "jobs" else "重新调用模型",
+                      "upload": "继续上传", "parsing": "查询解析", "download": "下载", "build": "生成正文",
+                      "attach": "添加附件", "export": "补写副本或索引"}
+            details = "\n".join(f"• {r['title']}（{stages[r['failed_tasks'][table]]}）" for r in group)
+            target = ("MinerU" if table == "jobs" else
+                      self.config.data.get("translate_provider") or self.config.data["llm_provider"]
+                      if table == "translations" else self.config.data["llm_provider"])
+            text = f"恢复勾选的 {len(group)} 个{label}任务？服务商 {target}。上传或调用模型可能再次计费。\n\n{details}"
+            if QMessageBox.question(self, "重试失败", text) == QMessageBox.StandardButton.Yes:
+                self.engine.command("retry", (table, [r["key"] for r in group]))
 
     def toggle_switch(self):
         if self._watching:
@@ -1186,19 +1356,23 @@ class Window(QMainWindow):
             self.tabs.setCurrentWidget(self.settings_page)
             self.settings_message.setText("请先填写 MinerU API Token 并保存。")
             return
-        busy = ("排队中", "上传 PDF", "云端解析", "下载结果", "生成 Markdown", "添加到 Zotero")
-        pending = [r for r in self.checked_rows() if not r["markdowns"] and r["status"] not in busy]
+        rows = self.checked_rows()
+        pending = [r for r in rows if r.get("conversion_stage") in ACTIVE or
+                   (not r["markdowns"] and r.get("pdf_key") and r.get("conversion_stage") != "failed")]
         if not pending and not self.smoke:
-            QMessageBox.information(self, "开始转换", "请先在右侧列表前面的方框中勾选要转换的论文。")
+            QMessageBox.information(self, "开始转换", "请先勾选有原文 PDF 的论文。失败任务请使用“重试失败”。")
             return
         if pending and not self.smoke:
+            uploads = sum(r.get("conversion_stage") not in ACTIVE or r.get("conversion_stage") == "queued" for r in pending)
+            names = "\n".join("• " + (r["pdf_name"] or r["title"]) for r in pending[:10])
+            auto = "新转换完成后将自动总结，按模型用量计费。" if self.summary_auto.isChecked() else ""
             answer = QMessageBox.question(self, "开始转换",
-                f"将把勾选的 {len(pending)} 篇论文上传到 MinerU 解析（会消耗解析额度，每日 1000 页高优先级额度），"
-                f"全部完成后开关自动关闭。\n\n确定开始吗？")
+                f"待提交 {uploads} 篇，继续原阶段 {len(pending)-uploads} 篇。上传会使用 MinerU 额度。{auto}\n"
+                f"{names}\n确定开始吗？")
             if answer != QMessageBox.StandardButton.Yes:
                 return
         if self.save_settings():
-            self.engine.command("start")
+            self.engine.command("start", [r["key"] for r in pending])
 
     def probe(self):
         if self.save_settings():
@@ -1215,6 +1389,8 @@ class Window(QMainWindow):
             return None, None
         item = items[0]
         top = item.parent() or item
+        if top.isHidden():
+            return None, None
         key = top.data(0, PAPER_ROLE)
         return next((r for r in self._rows if r["key"] == key), None), item.data(0, CHILD_ROLE)
 
@@ -1250,6 +1426,9 @@ class Window(QMainWindow):
         menu = QMenu(self)
         if child:
             menu.addAction("打开", lambda: self.open_child(child))
+            if child["kind"] == "pdf":
+                key = item.parent().data(0, PAPER_ROLE)
+                menu.addAction("指定为转换原文", lambda: self.engine.command("source", (key, child["key"])))
             menu.addAction("在 Zotero 中显示", lambda: QDesktopServices.openUrl(
                 QUrl("zotero://select/library/items/" + child["key"])))
             menu.addSeparator()
@@ -1274,15 +1453,17 @@ class Window(QMainWindow):
         box.setText(f"把《{paper['title'][:60]}》下的“{name}”移入 Zotero 回收站吗？")
         notes = []
         if child["kind"] == "summary":
-            notes = [c for c in paper.get("children", []) if c["kind"] == "note"
-                     and c.get("title", "").startswith(("AI 论文总结", "AI paper card"))]
+            stored = self.store.statuses("summaries", [paper["key"]]).get(paper["key"], {})
+            if stored.get("result_key") == child["key"] and stored.get("note_key"):
+                notes = [c for c in paper.get("children", [])
+                         if c["kind"] == "note" and c["key"] == stored["note_key"]]
         tips = {"markdown": "删除后可以重新转换这篇论文的 PDF。", "summary": "删除后可以重新生成 AI 总结。",
                 "translation": "删除后可以重新生成双语 PDF。",
                 "pdf": "注意：删除 PDF 后，本软件无法再转换这篇论文（除非重新添加 PDF）。"}
         box.setInformativeText(tips.get(child["kind"], "") + "\n可以在 Zotero 的回收站中恢复。")
         also = None
         if notes:
-            also = QCheckBox("同时删除对应的 AI 总结笔记")
+            also = QCheckBox("同时删除关联笔记：" + notes[0].get("title", notes[0]["key"]))
             also.setChecked(True)
             box.setCheckBox(also)
         confirm = box.addButton("移入回收站", QMessageBox.ButtonRole.DestructiveRole)
@@ -1312,7 +1493,7 @@ class Window(QMainWindow):
                     == QMessageBox.StandardButton.Yes:
                 if self.save_settings():
                     self.engine.command("choice", ([paper["key"]], True))
-                    self.engine.command("start")
+                    self.engine.command("start", [paper["key"]])
             return
         if QMessageBox.question(self, "重新生成 AI 总结", f"已删除《{paper['title'][:60]}》的 AI 总结卡片。\n\n"
                                               "现在重新生成 AI 总结吗？") == QMessageBox.StandardButton.Yes:
@@ -1371,17 +1552,28 @@ class Window(QMainWindow):
         if box.clickedButton() is update:
             self.install_bridge()
 
-    def install_bridge(self):
-        if not self.save_settings():
-            return
+    def install_bridge(self, *, source=None):
         base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
-        source = base / "resources" / "mineru-zotero-bridge.xpi"
+        if source is None:
+            installed = self.updates.info.get("version")
+            if installed:
+                try:
+                    if updates.newer(installed, updates.PLUGIN_VERSION):
+                        QMessageBox.information(self, "已安装更高版本", "保留当前桥接插件，未执行降级。")
+                        return
+                except ValueError:
+                    pass
+            source = base / "resources" / updates.PLUGIN
         if not source.is_file():
             QMessageBox.information(self, "插件尚未打包", "请先运行 build.py 生成桥接插件。")
             return
         target = self.config.home / "install" / source.name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+        except OSError as error:
+            QMessageBox.warning(self, "插件准备失败", str(error))
+            return
         QApplication.clipboard().setText(str(target))
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target.parent)))
         QMessageBox.information(self, "安装/更新 Zotero 桥接插件",
@@ -1390,7 +1582,8 @@ class Window(QMainWindow):
             "2. 点击右上角齿轮 → “从文件安装插件…”。\n"
             "3. 在文件名框中粘贴路径（Ctrl+V），选择 mineru-zotero-bridge.xpi 并安装。\n"
             "4. 返回本软件点击“刷新 Zotero 连接”，右上角显示“插件已连接”即可。\n\n"
-            "升级本软件后需要重新安装一次插件（会自动覆盖旧版本）。\n\n" + str(target))
+            "请在任务空闲时安装。旧版插件首次需手动更新，之后也可由 Zotero 检查更新。\n\n" + str(target))
+        self.engine.command("bridge-check")
 
     # ------------------------------------------------------------------ research reviews and tracking
     def research_roots(self) -> list[str]:
@@ -1420,7 +1613,8 @@ class Window(QMainWindow):
 
     def _show_research_switch(self):
         on = self.config.data["research_enabled"]
-        self.research_switch.setText("■ 关闭研究综述与追踪" if on else "▶ 开启研究综述与追踪")
+        self.research_switch.setText("关闭定期任务" if on else "开启定期任务")
+        self.research_switch.setIcon(icon("pause" if on else "play", "#ffffff"))
         self.research_switch.setObjectName("danger" if on else "primary")
         self.research_switch.style().unpolish(self.research_switch)
         self.research_switch.style().polish(self.research_switch)
@@ -1482,7 +1676,9 @@ class Window(QMainWindow):
             self.save_settings()
             self._show_research_switch()
             self.researcher.command("both")
-        elif changed:
+        elif changed or plan.get("render"):
+            if not changed:
+                detail += "将用已保存的综述更新本地报告和索引。"
             if not self.smoke and QMessageBox.question(self, "更新研究综述", detail + "\n\n确定开始吗？") != QMessageBox.StandardButton.Yes:
                 self.research_progress.setText("未更新。")
                 return
@@ -1608,7 +1804,9 @@ class Window(QMainWindow):
         selected = set(self.selected_collections() if self.tree.topLevelItemCount() else self.config.data["collections"])
         self._tree_populating = True
         self.tree.clear()
-        root = QTreeWidgetItem(self.tree, ["我的文库（全部条目）"])
+        root = QTreeWidgetItem(self.tree, ["我的文库"])
+        root.setIcon(0, icon("books", "#087d76"))
+        root.setToolTip(0, "勾选后列出文库全部条目")
         root.setData(0, Qt.ItemDataRole.UserRole, "__all__")
         root.setCheckState(0, Qt.CheckState.Checked if "__all__" in selected else Qt.CheckState.Unchecked)
         nodes = {}
@@ -1616,6 +1814,8 @@ class Window(QMainWindow):
             count = collection.get("meta", {}).get("numItems")
             label = collection["data"]["name"] + (f"  ({count})" if count else "")
             item = QTreeWidgetItem([label])
+            item.setIcon(0, icon("folder", "#658295"))
+            item.setToolTip(0, label)
             item.setData(0, Qt.ItemDataRole.UserRole, collection["key"])
             item.setCheckState(0, Qt.CheckState.Checked if collection["key"] in selected else Qt.CheckState.Unchecked)
             nodes[collection["key"]] = item
@@ -1650,17 +1850,18 @@ class Window(QMainWindow):
     @staticmethod
     def _actions(paper: dict) -> list[str]:
         """What ticking this paper can lead to: convert, summarise or translate."""
-        actions = []
+        actions = ["点“重试失败”恢复指定任务"] if paper.get("failed_tasks") else []
         if not paper["markdowns"] and paper["pdf_key"]:
             actions.append("打开“开始转换”开关时转换")
         if paper["markdowns"] and not paper.get("summaries"):
-            actions.append("点“生成 AI 总结”总结")
+            actions.append("点“AI 总结”生成总结卡片")
         if paper.get("original_pdf") and not paper.get("translations"):
-            actions.append("点“生成双语 PDF”翻译")
+            actions.append("点“双语 PDF”生成双语 PDF")
         return actions
 
     def checked_rows(self) -> list[dict]:
-        return [r for r in self._rows if self._checkable(r) and r["selected"]]
+        return [r for item, r in zip(self._paper_items(), self._rows)
+                if self._checkable(r) and r["selected"] and not item.isHidden()]
 
     def _show_summary_progress(self, item, paper: dict):
         """The paper the model is reading shows “阅读中 xx%” over a bar; every other paper its plain status."""
@@ -1685,6 +1886,7 @@ class Window(QMainWindow):
             for paper in self._rows:
                 if paper["key"] == key:
                     paper["selected"] = checked
+            self._selection_count()
             self.engine.command("choice", ([key], checked))
 
     def header_clicked(self, section):
@@ -1699,6 +1901,7 @@ class Window(QMainWindow):
             paper["selected"] = checked
             item.setCheckState(0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
         self._rows_populating = False
+        self._selection_count()
         self.engine.command("choice", ([r["key"] for _, r in rows], checked))
 
     def populate_rows(self, data):
@@ -1707,13 +1910,24 @@ class Window(QMainWindow):
         if current is not None:
             child = current.data(0, CHILD_ROLE)
             keep = ("child", child["key"]) if child else ("paper", current.data(0, PAPER_ROLE))
+        previous = self._rows
         self._rows = data["rows"]
+        rebuild = (len(previous) != len(self._rows) or any(
+            old["key"] != new["key"] or old.get("children") != new.get("children")
+            for old, new in zip(previous, self._rows)))
         self._rows_populating = True
         self.table.setUpdatesEnabled(False)
-        self.table.clear()
+        if rebuild:
+            self.table.clear()
         restore = None
-        for paper in self._rows:
-            top = QTreeWidgetItem(self.table)
+        for row_index, paper in enumerate(self._rows):
+            if not rebuild and previous[row_index] == paper:
+                continue
+            top = QTreeWidgetItem(self.table) if rebuild else self.table.topLevelItem(row_index)
+            if not rebuild:
+                top.setData(0, Qt.ItemDataRole.CheckStateRole, None)
+                top.setData(5, Qt.ItemDataRole.ForegroundRole, None)
+                top.setData(8, Qt.ItemDataRole.ForegroundRole, None)
             top.setData(0, PAPER_ROLE, paper["key"])
             if self._checkable(paper):
                 top.setFlags(top.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -1728,6 +1942,8 @@ class Window(QMainWindow):
             for col, value in enumerate(values, 1):
                 top.setText(col, str(value))
                 top.setToolTip(col, str(value))
+            top.setToolTip(1, "\n".join(str(v) for v in values[:3] if v))
+            top.setToolTip(8, paper["detail"] or paper["status"])
             if not paper["markdowns"] and paper["status"] != "已完成":
                 top.setForeground(5, QColor("#94a3b8"))
             summary = paper.get("summary_status", "")
@@ -1753,15 +1969,18 @@ class Window(QMainWindow):
                 top.setForeground(8, QColor("#b91c1c"))
             elif status in ("上传 PDF", "云端解析", "下载结果", "生成 Markdown", "添加到 Zotero", "排队中"):
                 top.setForeground(8, QColor("#1d4ed8"))
+            if not rebuild:
+                continue
             for child in paper.get("children", []):
-                icon, label = CHILD_KINDS.get(child["kind"], ("📎", "附件"))
+                _, kind_name = CHILD_KINDS.get(child["kind"], ("📎", "附件"))
                 line = QTreeWidgetItem(top)
                 line.setFlags(line.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 line.setData(0, CHILD_ROLE, child)
                 name = child.get("filename") or child.get("title") or child["key"]
-                line.setText(1, f"{icon} {name}")
-                line.setToolTip(1, name)
-                line.setText(2, label)
+                line.setText(1, name)
+                line.setIcon(1, icon("file"))
+                line.setToolTip(1, f"{kind_name} · {name}")
+                line.setText(2, kind_name)
                 line.setForeground(2, QColor("#64748b"))
                 where = "笔记（双击在 Zotero 中打开）" if child["kind"] == "note" else (
                     str(self._child_path(child) or "") or "文件不在本机")
@@ -1782,19 +2001,38 @@ class Window(QMainWindow):
         done = sum(s.startswith("已完成") for s in statuses)
         has_md = sum(s == "已有 Markdown" for s in statuses)
         waiting = sum(s in STATUS_FILTERS[1][1] for s in statuses)
-        checked = len(self.checked_rows())
-        failed = sum("失败" in s for s in statuses)
+        failed = sum(bool(r.get("failed_tasks")) or "失败" in r["status"] for r in self._rows)
         bilingual = sum(1 for r in self._rows if r.get("translations"))
-        self.summary.setText(f"论文 {len(self._rows)} 篇  ·  已有 Markdown {has_md}  ·  本次已完成 {done}  ·  "
-                             f"已勾选 {checked}  ·  进行中/待转换 {waiting}  ·  失败 {failed}  ·  已有双语 PDF {bilingual}")
+        self.summary.setText(f"Markdown  {has_md + done}    ·    双语  {bilingual}    ·    待处理  {waiting}    ·    失败  {failed}")
         if data.get("scanned") and self._prompt_pending:
             self._prompt_pending = False
             QTimer.singleShot(0, self.offer_conversion)
 
     def apply_row_filter(self, *_):
         wanted = STATUS_FILTERS[self.status_filter.currentIndex()][1]
+        query = self.paper_search.text().strip().casefold()
+        visible = 0
         for item, paper in zip(self._paper_items(), self._rows):
-            item.setHidden(bool(wanted) and not any(paper["status"].startswith(w) or w in paper["status"] for w in wanted))
+            matches = not wanted or any(w in paper["status"] for w in wanted)
+            if self.status_filter.currentIndex() == 4:
+                matches |= bool(paper.get("failed_tasks"))
+            if query and matches:
+                matches = any(query in str(paper.get(k, "")).casefold() for k in
+                              ("title", "creator", "collections", "pdf_name", "md_display")) or any(
+                              query in str(child.get("filename", "")).casefold() for child in paper.get("children", []))
+            item.setHidden(not matches)
+            visible += int(matches)
+        total = len(self._rows)
+        self.total_label.setText(str(total) if total == visible else f"{visible} / {total}")
+        self.table.show_placeholder(visible, total, bool(self.selected_collections()))
+        self._selection_count()
+
+    def _selection_count(self):
+        count = len(self.checked_rows())
+        hidden = sum(item.isHidden() and row["selected"] and self._checkable(row)
+                     for item, row in zip(self._paper_items(), self._rows))
+        self.selected_label.setText(f"已勾选 {count} 篇" + (f" · 已隐藏 {hidden}" if hidden else ""))
+        self.selected_label.setToolTip("新任务只处理当前可见的勾选项。筛选不影响已经启动的任务。")
 
     # ------------------------------------------------------------------ engine events
     def handle_event(self, kind, data):
@@ -1804,21 +2042,37 @@ class Window(QMainWindow):
             self.populate_research_tree(data)
             if self.config.data["resume_switch"] and self.config.token and not self._resume_sent and not self.smoke:
                 self._resume_sent = True
-                if any(j["stage"] in ACTIVE for j in self.store.jobs().values()):
+                resume = [j["key"] for j in self.store.jobs().values()
+                          if j["stage"] in ACTIVE and self.store.selected(j["key"])]
+                if resume:
                     self._prompt_pending = False
-                    self.engine.command("start")
+                    self.engine.command("start", resume)
         elif kind == "rows":
             self.populate_rows(data)
+        elif kind == "bridge_info":
+            self.updates.show_bridge(data)
         elif kind == "connection":
-            self.connection.setText(data)
+            ready = "插件已连接" in data
+            if not ready:
+                self.updates.show_bridge({})
+            alert = not ready or "更新插件" in data
+            self.connection.setProperty("ready", ready)
+            self.connection.setProperty("alert", alert)
+            self.connection.setText(("●  " + data.split(" · ")[0] + " 已连接" if ready else
+                                     "●  检查 Zotero 连接") + (" · 建议更新插件" if ready and alert else ""))
             self.connection.setToolTip(data)
+            self.connection.style().unpolish(self.connection)
+            self.connection.style().polish(self.connection)
+            if not ready:
+                self.statusBar().showMessage(data, 15000)
         elif kind == "watching":
             self._watching = data
-            self.switch.setText("■ 停止转换" if data else "▶ 开始转换")
+            self.switch.setText("暂停转换" if data else "开始转换")
+            self.switch.setIcon(icon("pause" if data else "play", "#ffffff"))
             self.switch.setObjectName("danger" if data else "primary")
             self.switch.style().unpolish(self.switch)
             self.switch.style().polish(self.switch)
-            self.monitor_label.setText("● 转换开关：打开" if data else "转换开关：关闭")
+            self.monitor_label.setText("●  转换中" if data else "转换未开启")
         elif kind == "log":
             self.logs.append(datetime.now().strftime("%H:%M:%S") + "  " + str(data))
             logging.info("%s", data)
@@ -1834,7 +2088,7 @@ class Window(QMainWindow):
         elif kind == "batch_done":
             self.statusBar().showMessage(data["message"], 30000)
             if not self.smoke:
-                self.tray.showMessage("Zotero MinerU · 转换完成", data["message"])
+                self.tray.showMessage(NAME + " · 转换完成", data["message"])
         elif kind in ("summaries", "translations"):
             self.engine.command("publish")
         elif kind == "translation_plugin_outdated" and not self.smoke:
@@ -1853,14 +2107,15 @@ class Window(QMainWindow):
             self.resource_progress.show()
             self.resource_progress_text.setToolTip(text)
             if kind == "engine_download_done":
+                self.updates.refresh_engine("" if data["ok"] else text)
                 self.download_engine_button.setEnabled(True)
                 self.resource_progress.setRange(0, 100)
                 self.resource_progress.setValue(100 if data["ok"] else 0)
                 self.resource_progress_text.setText("翻译资源包：下载和配置成功" if data["ok"] else "翻译资源包：安装未完成")
                 self.statusBar().showMessage(text, 20000)
-                if not self._force_quit:
+                if not self._force_quit and not data.get("automatic"):
                     if data["ok"]:
-                        QMessageBox.information(self, "翻译资源包下载和配置成功", text)
+                        QMessageBox.information(self, "翻译引擎已就绪", text)
                     else:
                         QMessageBox.warning(self, "翻译资源包安装未完成", text)
             else:
@@ -1889,7 +2144,7 @@ class Window(QMainWindow):
 
     def _tray(self):
         self.tray = QSystemTrayIcon(self.windowIcon(), self)
-        self.tray.setToolTip("Zotero MinerU · PDF 转 Markdown")
+        self.tray.setToolTip(NAME + " · PDF 转 Markdown")
         menu = QMenu(self)
         show = QAction("显示主窗口", self)
         show.triggered.connect(self.restore)
@@ -1911,9 +2166,10 @@ class Window(QMainWindow):
     def closeEvent(self, event):
         if not self._force_quit and not self.smoke and QSystemTrayIcon.isSystemTrayAvailable():
             self.hide()
-            self.tray.showMessage("Zotero MinerU", "软件已缩到托盘，转换开关状态保持。右键托盘图标可退出。")
+            self.tray.showMessage(NAME, "软件已缩到托盘，转换开关状态保持。右键托盘图标可退出。")
             event.ignore()
             return
+        self.updates.shutdown()
         self._engine_install_cancel.set()
         self.engine.close()
         self.summarizer.close()
@@ -1923,36 +2179,6 @@ class Window(QMainWindow):
 
     def quit_app(self):
         self._force_quit = True
-        self._engine_install_cancel.set()
-        self.engine.close()
-        self.summarizer.close()
-        self.researcher.close()
-        self.translator.close()
         self.tray.hide()
         self.close()
         QApplication.instance().quit()
-
-
-STYLE = """
-QWidget {font-family:'Microsoft YaHei UI','Microsoft YaHei','Segoe UI';font-size:13px;color:#1e293b;}
-QMainWindow {background:#f4f7fb;}
-QLabel#title {font-size:25px;font-weight:700;color:#16345c;}
-QLabel#muted {color:#64748b;}
-QWidget#settingsPage {background:white;}
-QGroupBox#researchSettings {background:white;}
-QLabel#monitor {font-weight:600;color:#15803d;}
-QTabWidget::pane {background:white;border:1px solid #dce4ef;border-radius:7px;}
-QTabBar::tab {padding:9px 22px;margin-right:5px;background:#e8eef7;border-radius:5px;}
-QTabBar::tab:selected {background:#2563eb;color:white;}
-QPushButton {padding:7px 12px;border:1px solid #cbd5e1;border-radius:5px;background:white;}
-QPushButton:hover {background:#eff6ff;border-color:#60a5fa;}
-QPushButton#primary {background:#2563eb;color:white;border-color:#2563eb;}
-QPushButton#danger {background:#dc2626;color:white;border-color:#dc2626;}
-QPushButton:disabled {color:#94a3b8;background:#f1f5f9;}
-QLineEdit,QComboBox,QSpinBox {padding:5px;border:1px solid #cbd5e1;border-radius:4px;background:white;}
-QTreeWidget,QTextEdit {border:1px solid #e2e8f0;border-radius:4px;background:white;}
-QTreeWidget {alternate-background-color:#f8fafc;selection-background-color:#dbeafe;selection-color:#1e293b;}
-QHeaderView::section {background:#f1f5f9;border:0;border-bottom:1px solid #dce4ef;padding:7px;}
-QGroupBox {font-weight:600;border:1px solid #dce4ef;border-radius:6px;margin-top:14px;padding-top:16px;}
-QGroupBox::title {subcontrol-origin:margin;left:12px;padding:0 6px;}
-"""

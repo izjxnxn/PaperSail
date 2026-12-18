@@ -24,11 +24,8 @@ ROUTES = {"citing": "引用了本分类论文", "similar": "Semantic Scholar 相
 GATE_MIN_PAPERS, GATE_MIN_CANDIDATES = 8, 20
 SYSTEM = ("你是一名科研文献筛选助手，负责判断新发表的论文与研究者某个研究方向的相关程度。只依据给出的标题、期刊、摘要和引用线索判断，"
           "不编造论文内容。只输出 JSON。")
-SCORE = """研究方向：文献分类“{path}”
-方向描述：{profile}
+SCORE = """方向描述：{profile}
 关键词：{keywords}
-本分类的代表论文：
-{examples}
 
 下面是 {count} 篇新发表的候选论文。请逐篇按 0–10 分评价它与这个研究方向的相关程度：
 - 9–10：研究对象和方法都与本方向高度一致，研究者很可能需要阅读；
@@ -112,6 +109,8 @@ def track(scholar, seeds: list[dict], *, path: str, profile: dict, since: str, l
     # ---- resolve the collection's papers on Semantic Scholar (ids, citation counts, SPECTER2 vectors)
     lookups, owners = [], []
     for seed in seeds:
+        if s2_cache.get(seed["key"], {}).get("doi") != seed.get("doi", ""):
+            s2_cache[seed["key"]] = {"doi": seed.get("doi", "")}
         known = s2_cache.get(seed["key"], {}).get("id")
         if seed.get("doi") or known:
             lookups.append(known or "DOI:" + seed["doi"])
@@ -271,7 +270,6 @@ def track(scholar, seeds: list[dict], *, path: str, profile: dict, since: str, l
 
     # ---- the model reads titles and abstracts and scores each against the collection's profile
     labels = {s["code"]: s["label"] for s in seeds}
-    examples = "\n".join(f"- {s['code']} {s['label']}：{s['title']}" for s in seeds[:12])
     scored: dict[int, dict] = {}
     for start in range(0, len(chosen), 10):
         batch = chosen[start:start + 10]
@@ -280,13 +278,13 @@ def track(scholar, seeds: list[dict], *, path: str, profile: dict, since: str, l
         for n, candidate in enumerate(batch, start + 1):
             clues = []
             if candidate["cites"]:
-                clues.append("引用了本分类 " + "、".join(f"{c}（{labels.get(c, '')}）" for c in candidate["cites"][:6]))
+                clues.append("引用了本分类 " + "、".join(candidate["cites"][:6]))
             clues += [ROUTES[r] for r in candidate["routes"] if r != "citing"]
             abstract = (candidate.get("abstract") or "（无摘要）")[:1200]
             blocks.append(f"[T{n}] {candidate.get('date', '')[:7]} · {candidate.get('venue') or '来源不详'}\n"
                           f"标题：{candidate['title']}\n线索：{'；'.join(clues)}\n摘要：{abstract}")
-        prompt = SCORE.format(path=path, profile=profile.get("profile") or "（暂无综述，根据代表论文判断）",
-                              keywords="；".join(profile.get("keywords", [])) or "—", examples=examples,
+        prompt = SCORE.format(profile=profile.get("profile") or "（暂无综述，信息不足时请明确说明）",
+                              keywords="；".join(profile.get("keywords", [])) or "—",
                               count=len(batch), language="简体中文" if lang == "zh" else "English",
                               candidates="\n\n".join(blocks))
         try:

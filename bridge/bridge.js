@@ -2,7 +2,7 @@
    creation, and moving a paper's own attachments/notes to the Zotero trash. */
 var MineruBridge = {
     PROTOCOL: 5,
-    VERSION: "2.3.1",
+    VERSION: "2.3.4",
     // Same pieces Zotero uses for PDF names ("作者 - 年份 - 标题"), joined as 作者_标题.
     NAME_TEMPLATE: '{{ firstCreator suffix="_" }}{{ title truncate="100" }}',
     revision: 0,
@@ -128,6 +128,14 @@ var MineruBridge = {
         const parent = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, data.parent_key);
         if (!parent || parent.deleted || !parent.isRegularItem()) throw new Error("论文条目不存在或已删除。");
 
+        if (data.source_key) {
+            if (!/^[A-Z0-9]{8}$/.test(data.source_key)) throw new Error("原文标识无效。");
+            const source = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, data.source_key);
+            if (!source || source.deleted || source.parentID !== parent.id || !source.isAttachment()
+                    || source.attachmentContentType !== "application/pdf") {
+                throw new Error("原 PDF 已删除或移动，未添加结果。");
+            }
+        }
         const file = this.normalized(data.file);
         const pdf = kind === "translation";
         const pattern = pdf ? /^(双语|译文)_.+\.pdf$/i : /\.md$/i;
@@ -151,13 +159,14 @@ var MineruBridge = {
             if (!existing || existing.deleted || !sameKind(existing)) continue;
             const path = await existing.getFilePathAsync();
             if (path && this.normalized(path).path.toLowerCase() === lower) {
-                return { key: existing.key, path, skipped: true };
+                return { key: existing.key, path, skipped: true, reason: "same_file" };
             }
             if (data.replace_key && existing.key === data.replace_key) { replaced = existing; continue; }
             // A paper that already has a Markdown (or a summary card, or a bilingual PDF) is never given a second one.
-            if (!data.replace_key) return { key: existing.key, path: path || "", skipped: true };
+            if (!data.replace_key) return { key: existing.key, path: path || "", skipped: true, reason: "existing" };
         }
 
+        if (data.replace_key && !replaced) throw new Error("待更新的卡片已改变，请重新扫描。");
         const options = { file: file.path, parentItemID: parent.id, title: String(data.title || file.leafName).slice(0, 240),
             contentType: pdf ? "application/pdf" : "text/markdown" };
         if (!pdf) options.charset = "utf-8";

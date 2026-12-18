@@ -20,7 +20,8 @@ from datetime import date
 from pathlib import Path
 
 from .clients import ServiceError
-from .llm import ContextTooLong
+from .llm import ContextTooLong, LLMClient
+from .markdown import HTML_IMAGE, MD_IMAGE
 
 
 class Cancelled(Exception):
@@ -227,7 +228,8 @@ def _shrink(data: bytes, longest: int = 1024) -> tuple[str, bytes, int] | None:
     return "image/jpeg", bytes(buffer.data()), pixels
 
 
-def extract_figures(markdown: str, lang: str = "zh", limit: int = 30, base_dir: Path | None = None) -> tuple[str, list[dict]]:
+def extract_figures(markdown: str, lang: str = "zh", limit: int = 30, base_dir: Path | None = None,
+                    *, counts=None) -> tuple[str, list[dict]]:
     """Replace each figure by a numbered [图 N] marker and collect the figures (embedded or beside the file) in order."""
     figures, numbers = [], {}
     word = "图" if lang == "zh" else "Figure"
@@ -258,7 +260,10 @@ def extract_figures(markdown: str, lang: str = "zh", limit: int = 30, base_dir: 
                         "data": base64.b64encode(shrunk[1]).decode("ascii")})
         return f"[{word} {numbers[target]}]"
 
-    text = re.sub(r"!\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^)\s]+)[^)\n]*\)", lambda m: figure(m.group(1)), markdown)
+    images = re.compile(MD_IMAGE.pattern + "|" + HTML_IMAGE.pattern, re.I)
+    text = images.sub(lambda m: figure(m["target"] or m["html_target"]), markdown)
+    if counts is not None:
+        counts.update(available=len(figures), ignored=len(numbers) - len(figures))
     return text, figures
 
 
@@ -415,10 +420,14 @@ def trim_card(card: dict, limit: int) -> dict:
     total = card_words(card)
     if total <= limit:
         return card
-    ratio = limit / total * 0.95
+    # Include the header in the same word budget as the seven sections.
+    fixed = count_words(" ".join([card["one_line"], *card["keywords"]]))
+    if fixed >= limit:
+        raise ServiceError("一句话总结与关键词已达到字数上限，请增大上限或重新生成。")
+    ratio = (limit - fixed) / max(1, total - fixed)
     sections = {}
     for name, text in card["sections"].items():
-        budget = max(20, int(count_words(text) * ratio))
+        budget = int(count_words(text) * ratio)
         kept, used = [], 0
         lines = text.splitlines()
         for line in lines:
@@ -432,7 +441,10 @@ def trim_card(card: dict, limit: int) -> dict:
                 kept.append(partial)
             break
         sections[name] = "\n".join(kept).rstrip() + ("……" if kept != lines else "")
-    return {**card, "sections": sections}
+    trimmed = {**card, "sections": sections}
+    if card_words(trimmed) > limit:
+        raise ServiceError("卡片仍超出字数上限，请检查生成结果。")
+    return trimmed
 
 
 def fit_card(call, card: dict, lang: str, limit: int, log=lambda message: None) -> dict:
@@ -469,9 +481,13 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
     `cancelled` is checked before every model call; once it returns True, Cancelled is raised.
     `step(calls done, calls planned)` is reported before every model call, for a progress bar.
     """
+    if isinstance(client, LLMClient):
+        client.cancelled = cancelled
+    initial_requests = getattr(client, "requests_sent", 0)
     figures = []
+    image_stats, sent = {}, set()
     if vision:
-        markdown, figures = extract_figures(markdown, lang, vision_max, base_dir)
+        markdown, figures = extract_figures(markdown, lang, vision_max, base_dir, counts=image_stats)
         if figures:
             log(f"已附上论文中的 {len(figures)} 张图片供模型查看。")
     text = clean_markdown(markdown)
@@ -492,9 +508,17 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
         step(usage["calls"], max(planned["calls"], usage["calls"] + 1))
         if images:
             prompt = prompt + "\n\n" + SEEING[lang]
-        answer, used = client.chat(system, prompt, max_tokens=max_output or None, images=images or None)
+        try:
+            answer, used = client.chat(system, prompt, max_tokens=max_output or None, images=images or None)
+        except ServiceError:
+            if cancelled():
+                raise Cancelled() from None
+            raise
+        if cancelled():
+            raise Cancelled()
         if images and getattr(client, "sees_images", True):
-            usage["images"] = max(usage.get("images", 0), len(images))
+            sent.update(image["number"] for image in images)
+            usage["images"] = len(sent)
         usage["input"] += used["input"]
         usage["output"] += used["output"]
         usage["calls"] += 1
@@ -547,7 +571,12 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
             if figures and not getattr(client, "sees_images", True):
                 log("该模型不支持看图，已自动改为只读文字。")
                 usage["images"] = 0
-            return fit_card(call, card, lang, max_words, log), usage
+            if max_words and card_words(card) > max_words:
+                meta["unabridged_card"] = card
+            card = fit_card(call, card, lang, max_words, log)
+            usage["requests"] = getattr(client, "requests_sent", usage["calls"]) - initial_requests
+            usage.update(image_stats)
+            return card, usage
         except ContextTooLong:
             size = min(budget, estimate_tokens(text))
             if size <= 4000:

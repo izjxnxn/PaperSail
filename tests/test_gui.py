@@ -80,6 +80,42 @@ class CheckboxTests(unittest.TestCase):
     def row(self, key):
         return next(n for n, r in enumerate(self.window._rows) if r["key"] == key)
 
+    def test_engine_rollback_hold_blocks_auto_only(self):
+        from zotero_mineru import engine_updates as eu
+        w = self.window
+        w.config.data.update(check_engine_updates=True, auto_install_engine=True, check_updates=False)
+        box = w.updates
+        box.candidate = eu.Package("2.8.8","0.8.2","a"*64,300)
+        with mock.patch.object(eu, "state", return_value={"active":"2.8.4","hold":"2.8.8"}), \
+                mock.patch.object(w,"install_engine") as install, mock.patch("zotero_mineru.updates.busy",return_value=False):
+            box.refresh_engine()
+            self.assertIn("暂停",box.engine_status.text())
+            box.auto_engine()
+            install.assert_not_called()
+            box.engine_update.click()
+            install.assert_called_once_with()
+            box.candidate=eu.Package("2.9.0","0.9.0","b"*64,300)
+            box.refresh_engine()
+            box.auto_engine()
+            install.assert_called_with(automatic=True)
+
+    def test_engine_updates_wait_until_idle(self):
+        from zotero_mineru import engine_updates as eu
+        w = self.window
+        box = w.updates
+        w.config.data.update(check_engine_updates=True, auto_install_engine=True, check_updates=False)
+        box.candidate = eu.Package("2.9.0","0.8.3","a"*64,300)
+        box.refresh_engine()
+        with mock.patch.object(w,"install_engine") as install:
+            with mock.patch("zotero_mineru.updates.busy",return_value=True):
+                box.auto_engine()
+                self.assertTrue(box.idle_engine.isActive())
+                install.assert_not_called()
+            with mock.patch("zotero_mineru.updates.busy",return_value=False):
+                box.auto_engine()
+                self.assertFalse(box.idle_engine.isActive())
+                install.assert_called_once_with(automatic=True)
+
     def test_installed_engine_suppresses_startup_download_prompt(self):
         with mock.patch("zotero_mineru.gui.engine_command", return_value=["installed.exe"]), \
                 mock.patch.object(QMessageBox, "question") as question:
@@ -92,7 +128,7 @@ class CheckboxTests(unittest.TestCase):
                 mock.patch.object(self.window, "install_engine") as install:
             self.window.offer_engine_download()
         install.assert_called_once()
-        self.assertEqual(self.window.download_engine_button.text(), "下载翻译资源包")
+        self.assertEqual(self.window.download_engine_button.text(), "安装或更新引擎")
 
     def test_resource_download_updates_progress_and_reenables_button(self):
         self.window.download_engine_button.setEnabled(False)
@@ -117,6 +153,169 @@ class CheckboxTests(unittest.TestCase):
         warning.assert_called_once()
         information.assert_not_called()
         self.assertEqual(self.window.resource_progress.value(), 0)
+
+    def test_search_limits_actions_and_preserves_checks(self):
+        w = self.window
+        with mock.patch.object(w.engine, "command") as engine:
+            for key in ("LEGACY00", "LEGACY02"):
+                w.table.topLevelItem(self.row(key)).setCheckState(0, Qt.CheckState.Checked)
+            w.paper_search.setText("  leGaCy 0 ")
+            self.assertEqual([r["key"] for r in w.checked_rows()], ["LEGACY00"])
+            self.assertIn("已隐藏 1", w.selected_label.text())
+            w.llm_key.setText("sk-test-key-123456")
+            with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes), \
+                    mock.patch.object(w.summarizer, "command") as summary:
+                w.generate_summaries()
+            summary.assert_any_call("enqueue", [("LEGACY00", "Legacy 0")])
+            w.header_clicked(0)
+            engine.assert_called_with("choice", (["LEGACY00"], False))
+            w.paper_search.setText("no papers match")
+            self.assertFalse(w.table.empty.isHidden())
+            self.assertEqual(w.checked_rows(), [])
+            w.paper_search.setText("2.PDF")
+            self.assertTrue(w.table.empty.isHidden())
+            self.assertEqual([r["key"] for r in w.checked_rows()], ["LEGACY02"])
+            w.paper_search.clear()
+            self.assertEqual([r["key"] for r in w.checked_rows()], ["LEGACY02"])
+            self.assertEqual(self.service.state["attach_requests"], [])
+
+    def test_scan_offer_and_actions_ignore_hidden_papers(self):
+        w = self.window
+        for r in w._rows:
+            r.update(markdowns=[], status="未勾选")
+        w.table.setCurrentItem(w.table.topLevelItem(self.row("LEGACY02")).child(0))
+        w.paper_search.setText("legacy 1")
+        self.assertEqual(w._current(), (None, None))
+        with mock.patch.object(w, "smoke", False), mock.patch.object(w, "save_settings", return_value=True), \
+                mock.patch.object(w.engine, "command") as engine, mock.patch("zotero_mineru.gui.QMessageBox") as box:
+            dialog = box.return_value
+            dialog.clickedButton.return_value = dialog.addButton.return_value
+            w.offer_conversion()
+            self.assertEqual(engine.call_args_list, [
+                mock.call("choice", (["LEGACY01"], True)), mock.call("start", ["LEGACY01"])])
+            self.assertNotIn("Legacy 2", dialog.setInformativeText.call_args.args[0])
+
+    def test_compact_navigation_columns_and_log(self):
+        w = self.window
+        w.resize(980, 610)
+        w.show()
+        for i in (1, 3, 2, 2, 0):
+            w.nav_buttons[i].click()
+            APP.processEvents()
+            self.assertEqual(w.tabs.currentIndex(), i)
+            self.assertEqual([j for j,b in enumerate(w.nav_buttons) if b.isChecked()], [i])
+            if i == 2:
+                w.settings_links[-1].click()
+                self.assertTrue(w.settings_links[-1].isChecked())
+                self.assertGreater(w.settings_page.scroll.verticalScrollBar().value(), 0)
+                w.settings_links[0].click()
+                self.assertTrue(w.settings_links[0].isChecked())
+        self.assertTrue(w.table.isColumnHidden(2))
+        action = w.column_button.menu().actions()[0]
+        action.trigger()
+        self.assertFalse(w.table.isColumnHidden(2))
+        self.assertGreaterEqual(w.table.columnWidth(1), 250)
+        action.trigger()
+        self.assertTrue(w.table.isColumnHidden(2))
+        w.log_button.click()
+        self.assertTrue(w.logs.isVisible())
+        w.log_button.click()
+        self.assertFalse(w.logs.isVisible())
+        self.assertIn("PaperSail", w.windowTitle())
+        self.assertFalse(w.windowIcon().isNull())
+        self.assertIn("PaperSail", w.tray.toolTip())
+        self.assertFalse(w.tray.icon().isNull())
+        w.handle_event("watching", True)
+        self.assertEqual(w.switch.text(), "暂停转换")
+        with mock.patch.object(w.engine, "command") as command:
+            w.switch.click()
+            command.assert_called_once_with("pause")
+        w.handle_event("watching", False)
+        self.assertEqual(w.switch.text(), "开始转换")
+
+    def test_update_detects_same_protocol_old_bridge_then_installed(self):
+        w = self.window
+        self.service.state.update(protocol=5, bridge_version="2.3.1")
+        w.engine.command("bridge-check")
+        self.wait(lambda: "2.3.1" in w.updates.plugin.text())
+        self.assertIn("更新至 2.3.4", w.updates.plugin.text())
+        self.assertIn("建议更新", w.connection.text())
+        self.service.state.update(bridge_version="2.3.4")
+        w.engine.command("bridge-check")
+        self.wait(lambda: "已匹配" in w.updates.plugin.text())
+        self.assertNotIn("建议更新", w.connection.text())
+        self.assertFalse(self.service.state["attach_requests"])
+
+    def test_updates_do_not_exit_during_jobs(self):
+        from zotero_mineru import updates
+        w = self.window
+        box = w.updates
+        box.ready = ("test asset", "test path")
+        box.deferred = "idle"
+        with mock.patch.object(w, "quit_app") as quit_app:
+            for worker, field, value in ((w,"_watching",True), (w.researcher,"running","review"),
+                                         (w.translator,"process",object()), (w.summarizer,"reading","key")):
+                with mock.patch.object(worker, field, value):
+                    self.assertTrue(updates.busy(w))
+                    box.when_idle()
+                    quit_app.assert_not_called()
+            with mock.patch.object(updates, "busy", return_value=False):
+                box.when_idle()
+                quit_app.assert_called_once()
+                self.assertEqual(box.pending_install, box.ready)
+        box.pending_install = None
+
+    def test_check_download_and_ask(self):
+        from zotero_mineru import updates
+        import hashlib
+        box = self.window.updates
+        body = b"simulated installer"
+        asset = updates.Asset("PaperSail-2.8.9-Setup-x64.exe", "https://github.com/", hashlib.sha256(body).hexdigest(),
+                              len(body),"2.8.9")
+        release = updates.Release("2.8.9","notes",asset,None,None)
+        with mock.patch.object(updates, "check",return_value=release) as check, \
+                mock.patch.object(updates,"stream",return_value=[body]), \
+                mock.patch.object(box,"offer") as offer:
+            box.search.click()
+            self.wait(lambda: not box.working)
+            check.assert_called_once()
+            offer.assert_called_once()
+            with mock.patch("zotero_mineru.update_ui.QMessageBox") as dialog:
+                box.setup.click()
+                self.wait(lambda: not box.working)
+                dialog.return_value.exec.assert_called_once()
+                self.assertIsNone(box.pending_install)
+                self.assertEqual(box.ready[1].read_bytes(),body)
+
+    def test_exit_update_deferred_or_cancelled(self):
+        box = self.window.updates
+        box.ready = ("asset","target")
+        box.deferred = "exit"
+        with mock.patch("zotero_mineru.updates.busy", return_value=True):
+            box.shutdown()
+            self.assertIsNone(box.pending_install)
+        with mock.patch("zotero_mineru.updates.busy", return_value=False):
+            box.cancel_plan()
+            box.shutdown()
+            self.assertIsNone(box.pending_install)
+            box.deferred = "exit"
+            box.shutdown()
+            self.assertEqual(box.pending_install, box.ready)
+        box.cancel_plan()
+        box.pending_install = None
+
+    def test_daily_update_setting_is_saved_and_respected(self):
+        box = self.window.updates
+        box.auto.setChecked(False)
+        self.assertTrue(self.window.save_settings())
+        self.assertFalse(Config(self.window.config.home).data["check_updates"])
+        with mock.patch.object(box, "run") as run:
+            box.start()
+            run.assert_not_called()
+            self.window.config.data["check_updates"] = True
+            box.start()
+            box.start()
+            self.assertEqual(run.call_count,1)
 
     def test_summaries_use_checkboxes_not_row_selection(self):
         table = self.window.table
@@ -250,6 +449,7 @@ class ConversionPromptTests(unittest.TestCase):
         self.service = Harness(self.root / "service")
         self.addCleanup(self.service.close)
         self.config = Config(self.root / "app")
+        self.config.data["check_updates"] = False
         self.config.token = "test-token"
         self.config.data.update({"collections": ["COLLECT1"], "zotero_port": self.service.server.server_port,
                                  "output_root": str(self.root / "output")})
@@ -278,7 +478,8 @@ class ConversionPromptTests(unittest.TestCase):
 
         with mock.patch.object(QMessageBox, "exec", exec_), \
                 mock.patch.object(QMessageBox, "clickedButton", lambda box: getattr(box, "_clicked", None)):
-            window = Window(self.config, smoke=False)
+            with mock.patch.object(Window, "offer_engine_download"):
+                window = Window(self.config, smoke=False)
             window.tray.hide()
             self.addCleanup(lambda: (window.quit_app(), window.engine.join(5), window.summarizer.join(5), window.store.close()))
             end = time.monotonic() + 15
@@ -343,9 +544,15 @@ class PaperTreeTests(unittest.TestCase):
         self.service.state["items"]["NOTEKEY1"] = item("NOTEKEY1", "note", parentItem="PARENT01",
                                                        note="<div><h1>AI 论文总结：Paper</h1></div>")
         self.window = Window(config, smoke=True)
-        self.addCleanup(lambda: (self.window.quit_app(), self.window.engine.join(5), self.window.summarizer.join(5),
-                                 self.window.store.close()))
+        self.addCleanup(self.stop_window)
         self.wait(lambda: self.window.table.topLevelItemCount() == 1)
+
+    def stop_window(self):
+        self.window.quit_app()
+        for worker in (self.window.engine, self.window.summarizer, self.window.researcher, self.window.translator):
+            worker.join(5)
+            self.assertFalse(worker.is_alive())
+        self.window.store.close()
 
     def wait(self, predicate, seconds=15):
         end = time.monotonic() + seconds
@@ -356,7 +563,41 @@ class PaperTreeTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail("timed out")
 
+    def test_unrelated_note_with_similar_title_is_not_trashed(self):
+        top = self.window.table.topLevelItem(0)
+        top.setExpanded(True)
+        self.window.table.setCurrentItem(top.child(2))
+
+        def answer(box):
+            self.assertIsNone(box.checkBox())
+            box._clicked = next(b for b in box.buttons() if b.text() == "移入回收站")
+
+        with mock.patch.object(QMessageBox, "exec", answer), \
+                mock.patch.object(QMessageBox, "clickedButton", lambda box: box._clicked), \
+                mock.patch.object(self.window.engine, "command") as command:
+            self.window.delete_selected()
+            self.assertEqual([c["key"] for c in command.call_args.args[1][1]], ["SUMKEY01"])
+
+    def test_switch_resume_only_and_failure_only(self):
+        row = dict(self.window._rows[0], selected=True, markdowns=[], conversion_stage="parsing")
+        window = self.window
+        with mock.patch.object(window, "checked_rows", return_value=[row]), \
+                mock.patch.object(window, "save_settings", return_value=True), \
+                mock.patch.object(window.engine, "command") as command, \
+                mock.patch.object(QMessageBox, "information") as info, \
+                mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            with mock.patch.object(window, "smoke", False):
+                window.toggle_switch()
+                command.assert_called_once_with("start", ["PARENT01"])
+                row["conversion_stage"] = "failed"
+                command.reset_mock()
+                window.toggle_switch()
+                command.assert_not_called()
+                info.assert_called_once()
+
     def test_expand_shows_files_and_delete_syncs_to_zotero(self):
+        self.window.store.enqueue_summary("PARENT01", "Paper")
+        self.window.store.update_summary("PARENT01", stage="done", result_key="SUMKEY01", note_key="NOTEKEY1")
         top = self.window.table.topLevelItem(0)
         self.assertEqual(top.childCount(), 4)
         labels = [top.child(n).text(2) for n in range(top.childCount())]
@@ -388,6 +629,25 @@ class PaperTreeTests(unittest.TestCase):
             self.window.delete_selected()
         self.assertIn("展开", info.call_args[0][2])
         self.assertEqual(self.service.state["attach_requests"], [])
+
+
+class IconTests(unittest.TestCase):
+    def test_brand_ico_frames(self):
+        import struct
+        from PySide6.QtGui import QImage
+        from zotero_mineru.design import write_brand
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_brand(root)
+            data = (root / "app.ico").read_bytes()
+            self.assertEqual(struct.unpack_from("<HHH", data), (0, 1, 10))
+            for i, size in enumerate((16, 20, 24, 32, 40, 48, 64, 96, 128, 256)):
+                length, start = struct.unpack_from("<II", data, 6 + 16*i + 8)
+                image = QImage.fromData(data[start:start + length])
+                self.assertEqual(image.size().toTuple(), (size, size))
+                self.assertTrue(image.hasAlphaChannel())
+            self.assertTrue((root / "PaperSail.svg").is_file())
+            self.assertEqual(QImage(str(root / "PaperSail.png")).width(), 512)
 
 
 if __name__ == "__main__":
@@ -440,11 +700,11 @@ class ResearchTabTests(unittest.TestCase):
                                            "input": 12000, "calls": 2}], "input": 12000, "calls": 2, "scope": 1, "model": "m"})
         self.assertTrue(w.config.data["research_enabled"])
         self.assertEqual(self.sent, ["estimate", "both"], "confirmed: review then tracking run at once")
-        self.assertEqual(w.research_switch.text(), "■ 关闭研究综述与追踪")
+        self.assertEqual(w.research_switch.text(), "关闭定期任务")
         self.assertEqual(Config(self.root / "app").data["research_roots"], ["COLLECT1"], "the choice is saved")
         w.toggle_research()
         self.assertFalse(w.config.data["research_enabled"])
-        self.assertEqual(w.research_switch.text(), "▶ 开启研究综述与追踪")
+        self.assertEqual(w.research_switch.text(), "开启定期任务")
 
     def test_status_rows_follow_the_collection_tree(self):
         w = self.window

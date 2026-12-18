@@ -10,39 +10,82 @@ import sys
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Zotero MinerU 中文 PDF 转 Markdown 工具")
+    parser = argparse.ArgumentParser(description="文舟 PaperSail · Zotero PDF 转 Markdown 工具")
     parser.add_argument("--data-dir", type=Path, help="独立配置目录（测试用，扩展进程需设置同一环境变量）")
     parser.add_argument("--smoke-test", type=Path, help="保存界面截图后自动退出，不启动云端解析")
+    parser.add_argument("--test-port", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--prepare-upgrade", action="store_true", help="仅在隔离副本中校验旧数据，不启动任务")
+    parser.add_argument("--migrate-only", action="store_true", help="迁移指定数据副本并退出，不运行任务")
     args = parser.parse_args()
+    if args.migrate_only and not args.data_dir:
+        parser.error("迁移命令必须明确提供数据目录")
+    if args.prepare_upgrade or args.migrate_only:
+        def no_network(event, details):
+            if event in ("socket.connect", "subprocess.Popen"):
+                raise PermissionError("升级校验禁止访问网络或启动其他进程")
+        sys.addaudithook(no_network)
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    if args.smoke_test:
+        if not args.data_dir or not args.test_port or args.test_port == 23119:
+            parser.error("截图测试必须使用独立数据目录和模拟端口。")
+        os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
+        def isolated(event, details):
+            if event == "socket.connect" and details[1] != ("127.0.0.1", args.test_port):
+                raise PermissionError("测试只允许访问模拟文库。")
+            if event == "subprocess.Popen":
+                raise PermissionError("截图时不启动其他程序。")
+        sys.addaudithook(isolated)
     if args.data_dir:
         os.environ["MINERU_ZOTERO_HOME"] = str(args.data_dir.resolve())
     from PySide6.QtCore import QLockFile, QTimer, Qt
     from PySide6.QtWidgets import QApplication, QMessageBox
-    from zotero_mineru.config import Config
-    from zotero_mineru.gui import STYLE, Window
+    from zotero_mineru.config import app_home
+    from zotero_mineru.upgrade import prepare
+    from zotero_mineru.design import NAME, STYLE, app_icon
+    from zotero_mineru.gui import Window
     app = QApplication(sys.argv[:1])
     app.styleHints().setColorScheme(Qt.ColorScheme.Light)
     app.setApplicationName("ZoteroMinerU")
+    app.setApplicationDisplayName(NAME)
+    app.setWindowIcon(app_icon())
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     # The Windows offscreen plugin has no system font database; use installed fonts for QA.
     if args.smoke_test:
         from PySide6.QtGui import QFontDatabase
-        for name in ("msyh.ttc", "segoeui.ttf"):
+        for name in ("msyh.ttc", "msyhbd.ttc", "segoeui.ttf", "seguisb.ttf"):
             font = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts" / name
             if font.is_file():
                 QFontDatabase.addApplicationFont(str(font))
     try:
-        config = Config()
-        lock = QLockFile(str(config.home / "application.lock"))
+        home = app_home().resolve()
+        home.mkdir(parents=True, exist_ok=True)
+        lock = QLockFile(str(home / "application.lock"))
         lock.setStaleLockTime(0)
         if not lock.tryLock(0):
+            if args.prepare_upgrade or args.migrate_only or args.smoke_test:
+                return 12
             QMessageBox.information(None, "软件已运行", "转换软件已在运行。请从系统托盘打开，避免重复上传。")
             return 0
-        config.save()
+        if args.prepare_upgrade:
+            prepare(home, probe=True)
+            lock.unlock()
+            return 0
+        if args.smoke_test:
+            from zotero_mineru.config import Config
+            cfg = Config(home)
+            if cfg.data["zotero_port"] != args.test_port or cfg.token or cfg.llm_keys or cfg.scholar_keys or cfg.data["research_enabled"]:
+                return 13
+        config = prepare(home)
+        if args.migrate_only:
+            lock.unlock()
+            return 0
     except Exception as error:
-        QMessageBox.critical(None, "配置加载失败", str(error))
+        if args.prepare_upgrade or args.migrate_only or args.smoke_test:
+            return 14
+        QMessageBox.critical(None, "升级或配置加载失败", "未启动任务，请保留原始数据与 backups 目录。\n" + str(error))
         return 1
     handler = RotatingFileHandler(config.home / "application.log", maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(message)s")
@@ -69,7 +112,12 @@ def main():
             window.settings_page.ensureWidgetVisible(window.translate_engine_label, 0, 220)
             app.processEvents()
             window.grab().save(str(target.with_name(target.stem + "-translate" + target.suffix)))
+            window.settings_links[-1].click()
+            app.processEvents()
+            window.grab().save(str(target.with_name(target.stem + "-updates" + target.suffix)))
             target.with_suffix(".json").write_text(json.dumps({
+                "bridge_version": window.updates.info.get("version"),
+                "bridge_status": window.updates.plugin.text(),
                 "title": window.windowTitle(), "collection_roots": window.tree.topLevelItemCount(),
                 "pdf_rows": window.table.topLevelItemCount(), "connection": window.connection.text(),
                 "token_masked": window.token.echoMode().name, "worker_running": window.engine.is_alive(),
@@ -86,7 +134,15 @@ def main():
         thread.join(timeout=3)
     if not any(thread.is_alive() for thread in threads):
         window.store.close()
-    lock.unlock()
+    stopped = not any(thread.is_alive() for thread in threads)
+    if stopped:
+        lock.unlock()
+        if window.updates.pending_install and not args.smoke_test:
+            from zotero_mineru.updates import launch
+            try:
+                launch(*window.updates.pending_install)
+            except Exception as error:
+                QMessageBox.warning(None, "更新未启动", str(error))
     return result
 
 

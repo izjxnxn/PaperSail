@@ -79,6 +79,11 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
     let result = await bridge.handle(request({ op: "status" }));
     assert.equal(result[0], 200);
     assert.equal(body(result).protocol, 5);
+    const manifest = JSON.parse(fs.readFileSync(require("node:path").join(__dirname, "../bridge/manifest.json"), "utf8"));
+    assert.equal(body(result).version, manifest.version);
+    assert.equal(manifest.applications.zotero.id, "mineru-bridge@local.zotero");
+    assert.equal(manifest.applications.zotero.update_url,
+        "https://github.com/izjxnxn/PaperSail/releases/latest/download/updates.json");
     observer.notify();
     assert.equal(bridge.revision, 1);
     result = await bridge.handle({ data: { op: "status" }, headers: { get: name => name.toLowerCase() === "x-mineru-bridge-token" ? token : null } });
@@ -96,6 +101,10 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
     assert.equal((await bridge.handle(request({ ...attach, file: "C:\\app\\workevil\\MD_a.md" })))[0], 400);
     assert.equal((await bridge.handle(request({ ...attach, mode: "copy" })))[0], 400);
 
+    assert.equal((await bridge.handle(request({ ...attach, source_key: "MISSING1" })))[0], 400);
+    assert.equal((await bridge.handle(request({ ...attach, source_key: "LEGACY02" })))[0], 400);
+    assert.equal((await bridge.handle(request({ ...attach, replace_key: "MISSING1" })))[0], 400);
+    attach.source_key = "PDFKEY01";
     // Concurrent duplicate requests create one attachment; later ones see the Markdown and skip.
     const results = await Promise.all([bridge.handle(request(attach)), bridge.handle(request(attach))]);
     assert(results.every(r => r[0] === 200));
@@ -104,6 +113,7 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
     assert.equal(calls[0][1].contentType, "text/markdown");
     assert.equal(body(results[0]).skipped, false);
     assert.equal(body(results[1]).skipped, true);
+    assert.equal(body(results[1]).reason, "existing");
     assert.equal(body(results[0]).key, body(results[1]).key);
 
     // A paper that already has any Markdown attachment never gets a second one.
@@ -141,7 +151,7 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
     assert.equal(body(result).skipped, true, "a bilingual PDF does not count as the paper's Markdown, which already exists");
 
     // Upgrading replaces the old folder-based result and moves it to the trash.
-    result = await bridge.handle(request({ ...attach, parent_key: "PARENT02", file: path.join(work, "PARENT02", "MD_x.md"), replace_key: "LEGACY02" }));
+    result = await bridge.handle(request({ ...attach, source_key: "", parent_key: "PARENT02", file: path.join(work, "PARENT02", "MD_x.md"), replace_key: "LEGACY02" }));
     assert.equal(result[0], 200);
     assert.equal(body(result).replaced, "LEGACY02");
     assert.equal(legacy.deleted, true);
@@ -149,6 +159,13 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
 
     // Trash: only a paper's own attachments/notes, never the paper or another item's files.
     const pdfOfFirst = [...items.values()].find(i => i.key === "PDFKEY01");
+    const third = regular("PARENT03");
+    const linkRequest = { ...attach, source_key: "", parent_key: third.key, mode: "link", file: linked };
+    const firstLink = body(await bridge.handle(request(linkRequest)));
+    const secondLink = body(await bridge.handle(request(linkRequest)));
+    assert.equal(secondLink.reason, "same_file");
+    assert.equal(secondLink.key, firstLink.key);
+    assert.equal(secondLink.path, linked);
     assert.equal((await bridge.handle(request({ op: "trash", parent_key: "PARENT02", keys: ["PDFKEY01"] })))[0], 400);
     assert.equal(pdfOfFirst.deleted, false);
     assert.equal((await bridge.handle(request({ op: "trash", parent_key: "PARENT01", keys: ["PARENT01"] })))[0], 400);

@@ -14,11 +14,11 @@
 
 | 组件 | 用途 | 官方许可证／说明 |
 |---|---|---|
-| [BabelDOC](https://github.com/funstory-ai/BabelDOC) 0.6.4 | PDF 解析、版面分析、译文排版与双语 PDF 生成 | [AGPL-3.0](https://github.com/funstory-ai/BabelDOC/blob/main/LICENSE)；未修改源码；运行时只替换了斜体字体的选择、不加载 PyMuPDF 2 自带的版面模型（见 `translate_worker/worker.py`） |
+| [BabelDOC](https://github.com/funstory-ai/BabelDOC/tree/v0.8.2) 0.8.2 | PDF 解析、版面分析、译文排版与双语 PDF 生成，含 Rust 扩展 | [AGPL-3.0](https://github.com/funstory-ai/BabelDOC/blob/v0.8.2/LICENSE)，运行时调整中文斜体字体选择，见 `translate_worker/worker.py` |
 | [PyMuPDF](https://github.com/pymupdf/PyMuPDF) / MuPDF | PDF 读写 | [AGPL-3.0](https://github.com/pymupdf/PyMuPDF/blob/main/COPYING)（或 Artifex 商业许可） |
 | DocLayout-YOLO 版面模型（BabelDOC 提供的 ONNX 版本） | 识别页面中的标题、正文、公式、图表 | [AGPL-3.0](https://github.com/opendatalab/DocLayout-YOLO)；首次使用时下载到 `%USERPROFILE%\.cache\babeldoc` |
 | 思源宋体/思源黑体、Noto、Go Noto Kurrent 等字体 | 嵌入译文 | [SIL Open Font License 1.1](https://openfontlicense.org/)；首次使用时下载 |
-| ONNX Runtime、OpenCV、NumPy、SciPy、scikit-learn、scikit-image、Hyperscan、Rtree、HarfBuzz、FreeType、tiktoken、httpx、OpenAI Python 等 | BabelDOC 的依赖 | 各自许可证（MIT、Apache-2.0、BSD、FreeType License 等），见 `BabelDocWorker\licenses` |
+| ONNX Runtime、OpenCV、NumPy、SciPy、scikit-learn、scikit-image、Hyperscan、FreeType、tiktoken、httpx、OpenAI Python 等 | BabelDOC 的依赖 | 各自许可证见 `BabelDocWorker\licenses` 和上游源码 |
 
 按 AGPL-3.0 的要求：BabelDOC 和 PyMuPDF 的完整源码可从上面的官方仓库按所列版本获取；`BabelDocWorker` 自身的源码（`translate_worker/worker.py` 及其调用的 `zotero_mineru/llm.py`）和打包脚本包含在本项目源码包中，依赖版本固定在 `translate_worker/requirements-lock.txt`。
 

@@ -122,6 +122,7 @@ class FakeService(BaseHTTPRequestHandler):
                 return self.send_json({"ok": False, "error": "桥接配对认证失败。"}, 403)
             if data["op"] == "status":
                 return self.send_json({"ok": True, "protocol": state.get("protocol", 4), "data_directory": "C:\\Zotero",
+                                       **({"version": state["bridge_version"]} if "bridge_version" in state else {}),
                                        "zotero_version": "9.0.6", "boot": "test", "revision": state["revision"]})
             if data["op"] == "names":
                 items = state["items"]
@@ -341,7 +342,9 @@ class StoreAndConfigTests(unittest.TestCase):
         self.assertTrue(store.enqueue(paper, {"model": "vlm"}))
         self.assertFalse(store.enqueue(paper, {"model": "vlm"}))
         store.update("PARENT01", stage="failed", resume_stage="attach", parts=[{"zip": "x"}])
-        self.assertEqual(store.retry_failed(), 1)
+        store.set_selected("PARENT01", True)
+        self.assertEqual(store.retry_failed("jobs", ["PARENT01"]), {"PARENT01"})
+        store.set_selected("PARENT01", False)
         self.assertEqual(store.job("PARENT01")["stage"], "attach")
         self.assertEqual(store.job("PARENT01")["parts"], [{"zip": "x"}])
         self.assertFalse(store.selected("PARENT01"), "papers are unticked by default")
@@ -620,7 +623,7 @@ class EngineFlowTests(unittest.TestCase):
         job = h.store.job("PARENT01")
         self.assertEqual((job["stage"], job["resume_stage"]), ("failed", "attach"))
         h.state["fail_attach"] = 0
-        h.engine.handle("retry", None)
+        h.engine.handle("retry", ("jobs", ["PARENT01"]))
         h.drain()
         self.assertEqual(h.store.job("PARENT01")["stage"], "done")
         self.assertEqual(len(h.state["batches"]), 1)
@@ -637,7 +640,7 @@ class EngineFlowTests(unittest.TestCase):
         self.assertEqual((job["stage"], job["resume_stage"]), ("failed", "queued"))
         h.state["cloud_failure"] = False
         h.state["token"] = "other"
-        h.engine.handle("retry", None)
+        h.engine.handle("retry", ("jobs", ["PARENT01"]))
         h.drain()
         self.assertFalse(h.engine.watching)
         self.assertIn(("watching", False), h.events)

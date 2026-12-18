@@ -27,9 +27,8 @@ def build_bridge():
 def build_worker():
     """dist/BabelDocWorker: the translation engine as its own console program (run hidden by the main program).
 
-    It is built from .venv-translate, whose packages are pinned in translate_worker/requirements-lock.txt, because
-    BabelDOC breaks with newer releases of some dependencies (bitstring 5 for BabelDOC 0.6.4)."""
-    python = ROOT / ".venv-translate" / "Scripts" / "python.exe"
+    Pin the Python and native Rust packages via translate_worker/requirements-lock.txt."""
+    python = Path(os.environ.get("PAPERSAIL_WORKER_PYTHON", ROOT / ".venv-translate" / "Scripts" / "python.exe"))
     if not python.is_file():
         raise RuntimeError("先按 translate_worker/requirements-lock.txt 创建 .venv-translate（见 README.md）")
     work = ROOT / "build" / "worker"
@@ -38,7 +37,7 @@ def build_worker():
                "--specpath", str(work), "--paths", str(ROOT), "--icon", str(ROOT / "resources" / "app.ico"),
                "--additional-hooks-dir", str(ROOT / "translate_worker" / "pyinstaller_hooks"),
                "--hidden-import", "tiktoken_ext.openai_public", "--hidden-import", "zotero_mineru.llm"]
-    for package in ("babeldoc", "freetype", "rtree", "hyperscan", "tiktoken_ext"):
+    for package in ("babeldoc", "freetype", "hyperscan", "tiktoken_ext"):
         command += ["--collect-all", package]
     for unused in ("tkinter", "matplotlib", "IPython", "pytest", "pymupdf.layout", "pymupdf4llm"):
         command += ["--exclude-module", unused]
@@ -82,13 +81,14 @@ def main():
         return
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication
-    from zotero_mineru.gui import app_icon
+    from zotero_mineru.design import write_brand
     app = QApplication([])
     icon = ROOT / "resources" / "app.ico"
-    if not app_icon().pixmap(64, 64).save(str(icon), "ICO"):
-        raise RuntimeError("Could not create executable icon")
+    write_brand(icon.parent)
     command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
-        "--name", "ZoteroMinerU", "--icon", str(icon),
+        "--name", "PaperSail", "--icon", str(icon),
+        "--version-file", str(ROOT / "tools/papersail-version.txt"),
+        "--add-data", str(ROOT / "zotero_mineru/*.svg") + os.pathsep + "zotero_mineru",
         "--add-data", str(ROOT / "resources") + os.pathsep + "resources", str(ROOT / "main.py")]
     # Other document tools on PATH can supply incompatible ICU DLLs to dependency scanning.
     import PySide6
@@ -106,7 +106,7 @@ def main():
     shutil.copy2(ROOT / "使用说明.md", delivery / "使用说明.md")
     shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", delivery / "THIRD_PARTY_NOTICES.md")
     subprocess.run([sys.executable, str(ROOT / "tools/package_release.py")], cwd=ROOT, check=True)
-    print("Executable:", delivery / "ZoteroMinerU.exe", flush=True)
+    print("Executable:", delivery / "PaperSail.exe", flush=True)
 
 
 if __name__ == "__main__":

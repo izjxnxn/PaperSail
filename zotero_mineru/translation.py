@@ -21,12 +21,12 @@ from .clients import (BILINGUAL_PREFIX, MONO_PREFIX, ServiceError, ZoteroClient,
                       is_markdown_attachment, is_translated_pdf, safe_message)
 from .config import BRIDGE_TRANSLATION_PROTOCOL
 from .llm import PROVIDERS
-from .markdown import fallback_base, page_count, unique_path, valid_filename
+from .markdown import fallback_base, page_count, publish_file, valid_filename, fingerprint
 from .resources import installed_worker
 
 GLOSSARY = "翻译术语表.csv"
 OLD_PLUGIN = "Zotero 中的插件需要更新到 2.3（设置页 → 安装/更新 Zotero 插件），更新后自动继续"
-NO_ENGINE = "没有找到翻译引擎 BabelDocWorker，请在“设置 → 保留排版翻译”点击“下载翻译资源包”。"
+NO_ENGINE = "未找到 BabelDocWorker，请在设置 → 关于与更新中启用随包引擎。"
 # Input + output per page including term extraction, for the cost hint (measured: DeepSeek, Ambati 2022, 25 pages).
 TOKENS_PER_PAGE = 8000
 
@@ -149,7 +149,8 @@ class Translator(threading.Thread):
             self.zotero = self.zotero_factory(self.settings["zotero_port"], self.bridge_token)
         elif action == "enqueue":
             self.cancelled.clear()
-            count = sum(self.store.enqueue_translation(key, title) for key, title in data)
+            meta = {"destination": list(translation_model(self.settings))}
+            count = sum(self.store.enqueue_translation(key, title, meta=meta) for key, title in data)
             provider, model, _ = translation_model(self.settings)
             self.log(f"已将 {count} 篇论文加入保留排版翻译队列（{PROVIDERS[provider][0]} · {model}）。")
             self.emit("translations", None)
@@ -184,15 +185,13 @@ class Translator(threading.Thread):
     def process_one(self):
         if self.stopping.is_set():
             return
-        now = time.time()
-        jobs = [j for j in self.store.translations().values() if j["stage"] in ("queued", "attach") and j["next_try"] <= now]
-        if not jobs:
+        job = self.store.next_task("translations")
+        if not job or self.cancelled.is_set():
             return
-        job = min(jobs, key=lambda j: (j["stage"] != "attach", j["created"]))
         try:
             self.advance(job)
         except Exception as error:
-            current = self.store.translations().get(job["key"])
+            current = self.store.statuses("translations", [job["key"]]).get(job["key"])
             if self.cancelled.is_set() and job["stage"] == "queued":
                 self.store.remove_translation(job["key"])
                 return
@@ -203,7 +202,8 @@ class Translator(threading.Thread):
             if isinstance(error, ServiceError) and error.retryable and attempt <= 3:
                 self.store.update_translation(job["key"], attempts=attempt, error=message, next_try=time.time() + 60 * attempt)
             else:
-                self.store.update_translation(job["key"], stage="failed", resume_stage=job["stage"], error=message,
+                self.store.update_translation(job["key"], stage="failed", resume_stage=getattr(error, "resume_stage", None)
+                                              or current["stage"], error=message,
                                               attempts=attempt)
             self.log(f"保留排版翻译失败：{job['title']}：{message}")
         finally:
@@ -233,7 +233,7 @@ class Translator(threading.Thread):
         return [c for c in self.zotero.children(key)
                 if c["data"].get("itemType") == "attachment" and not c["data"].get("deleted")]
 
-    def _source_pdf(self, key: str, children: list[dict]) -> tuple[Path, str]:
+    def _source_pdf(self, key: str, children: list[dict]) -> tuple[Path, str, str]:
         """The paper's original PDF on this computer (never a translation) and its file name."""
         originals = [c for c in children if c["data"].get("contentType") == "application/pdf"
                      and c["data"].get("linkMode") != "linked_url" and not is_translated_pdf(c["data"])]
@@ -248,7 +248,7 @@ class Translator(threading.Thread):
         with path.open("rb") as stream:
             if b"%PDF-" not in stream.read(1024):
                 raise ServiceError("附件内容不是有效的 PDF 文件。")
-        return path, child["data"].get("filename") or path.name
+        return path, child["data"].get("filename") or path.name, child["key"]
 
     def advance(self, job: dict):
         if job["stage"] == "queued":
@@ -260,6 +260,8 @@ class Translator(threading.Thread):
         key = job["key"]
         provider, model, base = translation_model(self.settings)
         secret = self.keys.get(provider, "")
+        if job["meta"].get("destination") != [provider, model, base]:
+            raise ServiceError("旧翻译任务或模型已改变，请核对服务商后确认重试。")
         if not secret and provider != "ollama":
             self.store.update_translation(key, progress="等待在设置中填写大模型 API Key", next_try=time.time() + 30)
             return
@@ -272,7 +274,7 @@ class Translator(threading.Thread):
             self.store.update_translation(key, stage="done", progress="条目已有双语 PDF，跳过")
             self.emit("translation_attached", key)  # the list may not know this PDF yet
             return
-        source, source_name = self._source_pdf(key, children)
+        source, source_name, source_key = self._source_pdf(key, children)
         data = item.get("data", {})
         creator = item.get("meta", {}).get("creatorSummary", "")
         try:
@@ -284,6 +286,7 @@ class Translator(threading.Thread):
         shutil.rmtree(folder, ignore_errors=True)
         (folder / "out").mkdir(parents=True)
         shutil.copy2(source, folder / "source.pdf")  # Zotero's file stays untouched and unlocked
+        source_sha = fingerprint(folder / "source.pdf")
         pages = page_count(folder / "source.pdf") or 0
         request = {"input": str(folder / "source.pdf"), "output_dir": str(folder / "out"), "work_dir": str(folder / "tmp"),
                    "name": pdf_filename(base_name), "mono_name": pdf_filename(base_name, MONO_PREFIX),
@@ -296,7 +299,7 @@ class Translator(threading.Thread):
         (folder / "job.json").write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
         self._progress(key, f"启动翻译引擎（{PROVIDERS[provider][0]} · {model}，{pages or '?'} 页）…")
         result = self._run_engine(key, command, folder, secret)
-        if key not in self.store.translations():
+        if self.cancelled.is_set() or self.stopping.is_set() or key not in self.store.statuses("translations", [key]):
             return  # stopped while the engine was working
         line, warnings = outcome(result)
         dual, mono = Path(result["dual"]), Path(result["mono"]) if result.get("mono") else None
@@ -304,14 +307,15 @@ class Translator(threading.Thread):
             # Link mode keeps every file in the output folder, like the Markdown files.
             output_root = Path(self.settings["output_root"])
             output_root.mkdir(parents=True, exist_ok=True)
-            for source in [dual] + ([mono] if mono else []):
-                placed = unique_path(output_root, source.name, key)
-                shutil.move(str(source), placed)
-                dual, mono = (placed, mono) if source == dual else (dual, placed)
+            dual = publish_file(output_root, dual.name, key, source=dual)
+            if mono:
+                mono = publish_file(output_root, mono.name, key, source=mono)
             shutil.rmtree(folder, ignore_errors=True)
-        meta = {"source": str(source), "base_name": base_name, "model": result.get("model", ""), "warnings": warnings,
+        meta = {"source": str(source), "source_key": source_key, "source_sha": source_sha,
+                "mode": self.settings["storage_mode"], "base_name": base_name,
+                "model": result.get("model", ""), "warnings": warnings,
                 **{name: result.get(name) for name in ("pages", "usage", "paragraphs", "seconds", "untranslated_pages",
-                                                       "missing_glyphs", "broken_chars")}}
+                                                       "missing_glyphs", "broken_chars", "preserved_reference_pages")}}
         self.store.update_translation(key, stage="attach", resume_stage="attach", file=str(dual),
                                       mono=str(mono or ""), meta=meta, attempts=0, error="", next_try=0,
                                       progress="已生成（" + line + "）" + ("；需检查：" + "；".join(warnings) if warnings else ""))
@@ -358,19 +362,30 @@ class Translator(threading.Thread):
         if not self._plugin_ready(key, f"双语 PDF 已生成（{target}），" if target else ""):
             return
         if not (target and target.is_file()):
-            self.store.update_translation(key, stage="queued", resume_stage="queued", file="", progress="双语 PDF 文件丢失，重新翻译")
-            return
+            raise ServiceError("双语 PDF 文件丢失，请确认后重新翻译。", resume_stage="queued")
         output_root = Path(self.settings["output_root"])
-        link = target.parent.resolve() == output_root.resolve()
+        meta = job["meta"]
+        if meta.get("source_key"):
+            item = self.zotero.item(meta["source_key"])
+            if (item["data"].get("deleted") or item["data"].get("parentItem") != key or
+                    fingerprint(self.zotero.file_path(meta["source_key"])) != meta["source_sha"]):
+                raise ServiceError("原 PDF 已变化，双语文件已保留，请核对后重新翻译。", resume_stage="queued")
+        link = meta.get("mode") == "link" if "mode" in meta else target.parent.resolve() == output_root.resolve()
         files = [target] + ([Path(job["mono"])] if job["mono"] and Path(job["mono"]).is_file() else [])
         attached = []
         for source in files:
-            result = self.zotero.bridge("attach", kind="translation", parent_key=key, file=str(source),
-                                        mode="link" if link else "import", title=source.stem)
+            receipts = meta.setdefault("receipts", {})
+            result = receipts.get(source.name)
+            if not result:
+                result = self.zotero.bridge("attach", kind="translation", parent_key=key, file=str(source),
+                                            source_key=meta.get("source_key", ""),
+                                            mode="link" if link else "import", title=source.stem)
+                receipts[source.name] = result
+                self.store.update_translation(key, meta=meta)
             attached.append((source, result))
-            if not link and not result.get("skipped") and self.settings.get("export_copy"):
-                output_root.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source, unique_path(output_root, source.name, key))
+            if not link and not result.get("skipped") and self.settings.get("export_copy") and not result.get("copy"):
+                result["copy"] = str(publish_file(output_root, source.name, key, source=source))
+                self.store.update_translation(key, meta=meta)
         final, result = attached[0]
         if not link:
             shutil.rmtree(self.work_dir / key, ignore_errors=True)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -12,9 +13,9 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from tools.package_release import source_files  # noqa: E402
+from tools.package_release import source_files, digest, bridge_manifest  # noqa: E402
 from zotero_mineru import __version__  # noqa: E402
-from zotero_mineru.resources import WORKER_ARCHIVE  # noqa: E402
+from zotero_mineru.resources import WORKER_ARCHIVE, WORKER_SHA256  # noqa: E402
 
 TOKEN = re.compile(rb"(?<![A-Za-z0-9_])(?:sk-(?!test|fake|dummy)[A-Za-z0-9_-]{24,}|gh[pousr]_[A-Za-z0-9]{30,}|"
                    rb"github_pat_[A-Za-z0-9_]{40,}|eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,})")
@@ -96,7 +97,9 @@ def local_credentials():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-local-config", action="store_true", help="在内存中比对本机已保存密钥，不输出密钥")
-    parser.add_argument("--sources-only", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sources-only", action="store_true")
+    mode.add_argument("--with-worker", action="store_true", help="要求同时存在固定版本翻译引擎")
     args = parser.parse_args()
     secrets = local_credentials() if args.check_local_config else []
     audit = Audit(secrets)
@@ -105,16 +108,47 @@ def main():
         audit.scan(path.relative_to(ROOT).as_posix(), path.read_bytes())
     if not args.sources_only:
         dist = ROOT / "dist"
-        portable = dist / f"ZoteroMinerU-{__version__}-Windows-x64.zip"
+        portable = dist / f"PaperSail-{__version__}-Portable-x64.zip"
+        archive = dist / f"PaperSail-{__version__}-source.zip"
+        installer = dist / f"PaperSail-{__version__}-Setup-x64.exe"
+        manifest = dist / "updates.json"
+        if json.loads(manifest.read_bytes()) != bridge_manifest(dist):
+            raise ValueError("插件更新清单不一致")
+        assets = [portable, archive, dist / "mineru-zotero-bridge.xpi", manifest, installer, dist / "engine.json"]
+        engine = dist / WORKER_ARCHIVE
+        from zotero_mineru.engine_updates import release_manifest
+        if json.loads((dist / "engine.json").read_bytes()) != release_manifest(engine):
+            raise ValueError("引擎清单不匹配")
+        if args.with_worker or engine.exists():
+            if not engine.is_file() or digest(engine) != WORKER_SHA256:
+                raise ValueError("翻译引擎缺失或版本校验失败。")
+            assets.append(engine)
+        sums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+        if sorted(sums) != sorted(f"{digest(p)}  {p.name}" for p in assets):
+            raise ValueError("发布文件校验失败。")
+        code = {p.relative_to(ROOT).as_posix(): digest(p) for p in sources}
+        with zipfile.ZipFile(archive) as zf:
+            if sorted(zf.namelist()) != sorted(code) or any(
+                    hashlib.sha256(zf.read(k)).hexdigest() != v for k, v in code.items()):
+                raise ValueError("源码压缩包与当前源码不一致。")
+        expected = {name: digest(dist / name) for name in ("PaperSail.exe", "mineru-zotero-bridge.xpi",
+                    "LICENSE", "使用说明.md", "THIRD_PARTY_NOTICES.md", "RELEASE_NOTES.md")}
+        expected[WORKER_ARCHIVE] = digest(engine)
+        expected["engine.json"] = digest(dist / "engine.json")
+        expected.update({"source/" + name: v for name, v in code.items()})
+        expected.update({p.relative_to(dist).as_posix(): digest(p) for p in (dist / "licenses").rglob("*") if p.is_file()})
         with zipfile.ZipFile(portable) as zf:
-            names = set(zf.namelist())
-        expected = {"ZoteroMinerU.exe", "mineru-zotero-bridge.xpi", "LICENSE", "使用说明.md"}
-        expected.update("source/" + p.relative_to(ROOT).as_posix() for p in sources)
-        if not expected <= names:
-            raise ValueError("主程序 ZIP 缺少插件或完整源码。")
-        for path in (portable, dist / f"ZoteroMinerU-{__version__}-source.zip", dist / WORKER_ARCHIVE):
-            audit.zip(path.name, path.read_bytes())
-        audit.executable(dist / "ZoteroMinerU.exe")
+            if sorted(zf.namelist()) != sorted([*expected, "SHA256.json"]) or json.loads(zf.read("SHA256.json")) != expected:
+                raise ValueError("主程序 ZIP 清单与构建目录不一致。")
+            for name, sha in expected.items():
+                if hashlib.sha256(zf.read(name)).hexdigest() != sha:
+                    raise ValueError("文件校验失败 " + name)
+        for path in assets:
+            if path.suffix in (".zip", ".xpi"):
+                audit.zip(path.name, path.read_bytes())
+            else:
+                audit.scan(path.name, path.read_bytes())
+        audit.executable(dist / "PaperSail.exe")
         worker = dist / "BabelDocWorker" / "BabelDocWorker.exe"
         if worker.is_file():
             audit.executable(worker)

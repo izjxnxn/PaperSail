@@ -20,10 +20,10 @@ from pathlib import Path
 from .clients import SKIP_TYPES, ServiceError, ZoteroClient, file_url_to_path, is_markdown_attachment, \
     is_summary_attachment, safe_message
 from .llm import PROVIDERS, LLMClient
-from .markdown import valid_filename, write_text
+from .markdown import fingerprint as file_digest, valid_filename, write_text
 from .research import (PROMPT_VERSION, SYSTEM, card_body, child_block, estimate_tokens, paper_block,
                        paper_label, render_map, render_markdown, review)
-from .scholar import ScholarClient, normalize_doi, normalize_title, short_id
+from .scholar import ScholarClient, item_doi, normalize_title, short_id
 from .tracking import render_tracking, track
 
 RESEARCH_DIR = "研究地图"
@@ -69,6 +69,8 @@ class Researcher(threading.Thread):
 
     # ---------------------------------------------------------------- control
     def command(self, action: str, data=None):
+        if action in ("both", "track", "review", "estimate") and not self.running:
+            self.cancelled.clear()
         self.commands.put((action, data))
 
     def cancel(self):
@@ -103,7 +105,7 @@ class Researcher(threading.Thread):
             try:
                 if action:
                     self.handle(action, data)
-                if time.time() - self.last_check >= 60:
+                if self.commands.empty() and time.time() - self.last_check >= 60:
                     self.last_check = time.time()
                     self.scheduled()
             except Exception as error:  # a worker must survive any single failure
@@ -129,11 +131,13 @@ class Researcher(threading.Thread):
 
     def guarded(self, kind: str, work):
         """Run one job with the running flag set; errors are logged and retried later by the schedule."""
-        self.cancelled.clear()
+        if self.cancelled.is_set():
+            return None
         self.running = kind
         self.publish()
         try:
-            return work()
+            result = work()
+            return None if self.cancelled.is_set() else result
         except ServiceError as error:
             self.log(("研究综述" if kind != "track" else "新文献追踪") + "未完成：" + str(error))
             self.store.set_value(f"{kind}_retry", time.time() + 3600)
@@ -146,7 +150,7 @@ class Researcher(threading.Thread):
     def scheduled(self):
         """Run what is due: reviews every N days (only changed collections are re-read), tracking every M days."""
         s = self.settings
-        if not s.get("research_enabled") or not s.get("research_roots") or self.running:
+        if self.cancelled.is_set() or not s.get("research_enabled") or not s.get("research_roots") or self.running:
             return
         now = time.time()
         due = lambda kind, days: (now - float(self.store.get_value(f"{kind}_last", "0") or 0) >= days * DAY  # noqa: E731
@@ -164,7 +168,9 @@ class Researcher(threading.Thread):
         provider, model, base = research_model(self.settings)
         if provider != "ollama" and not self.keys.get(provider):
             raise ServiceError(f"请先在“设置 → AI 论文总结”中填写 {PROVIDERS[provider][0]} 的 API Key。")
-        return self.llm_factory(provider, self.keys.get(provider, ""), model, base)
+        client = self.llm_factory(provider, self.keys.get(provider, ""), model, base)
+        client.cancelled = self.cancelled.is_set
+        return client
 
     def scholar(self):
         return self.scholar_factory(self.scholar_keys.get("s2", ""), self.scholar_keys.get("openalex", ""),
@@ -188,6 +194,22 @@ class Researcher(threading.Thread):
         for root in roots:
             visit(root)
         scope = set(order)
+        self._segments, self._parents = {}, {}
+        for parent, siblings in children.items():
+            groups = {}
+            for k in siblings:
+                clean = safe_name(by_key[k]["data"]["name"])
+                groups.setdefault(clean.casefold(), []).append(k)
+                self._segments[k], self._parents[k] = clean, parent
+            reserved = set(groups)
+            for group in groups.values():
+                if len(group) > 1:
+                    for k in group:
+                        name = self._segments[k] + "_" + k
+                        while name.casefold() in reserved:
+                            name += "_"
+                        self._segments[k] = name
+                        reserved.add(name.casefold())
 
         def path(key):
             names, node = [], by_key.get(key)
@@ -197,8 +219,12 @@ class Researcher(threading.Thread):
             return list(reversed(names))
         return by_key, {k: [c for c in v if c in scope] for k, v in children.items()}, order, path
 
-    def folder(self, names: list[str]) -> Path:
-        return Path(self.settings["output_root"]) / RESEARCH_DIR / Path(*[safe_name(n) for n in names])
+    def folder(self, key: str) -> Path:
+        parts = []
+        while key in self._segments:
+            parts.append(self._segments[key])
+            key = self._parents[key]
+        return Path(self.settings["output_root"]) / RESEARCH_DIR / Path(*reversed(parts))
 
     def papers(self, zotero, key: str) -> list[dict]:
         """Regular items directly in a collection, with their summary card, full text and abstract."""
@@ -214,7 +240,7 @@ class Researcher(threading.Thread):
             papers[item["key"]] = {"key": item["key"], "title": (data.get("title") or "").strip() or "（无标题）",
                                    "creator": item.get("meta", {}).get("creatorSummary", ""),
                                    "year": year if year.isdigit() else "", "venue": venue,
-                                   "doi": normalize_doi(data.get("DOI") or (data.get("extra") or "")),
+                                   "doi": item_doi(data),
                                    "abstract": (data.get("abstractNote") or "").strip(),
                                    "card": "", "card_path": "", "markdown_path": ""}
         for item in rows:
@@ -263,12 +289,14 @@ class Researcher(threading.Thread):
                 paper["openalex_count"] = cached.get("count")
 
     @staticmethod
-    def fingerprint(papers: list[dict], children: list[dict], lang: str) -> str:
-        material = [PROMPT_VERSION, lang,
-                    [(p["key"], p["title"], p["year"], p["source"], hashlib.sha1((p["card"] or p["abstract"]).encode()).hexdigest())
+    def fingerprint(papers: list[dict], children: list[dict], lang: str, path="", reread=0) -> str:
+        material = [PROMPT_VERSION, lang, path, reread,
+                    [(p["key"], p["title"], p["year"], p["source"], p["doi"], p["creator"], p["venue"],
+                      file_digest(Path(p["markdown_path"])) if reread and p.get("markdown_path") else "",
+                      hashlib.sha256((p["card"] or p["abstract"]).encode()).hexdigest())
                      for p in papers],
                     # A sub-collection's new review (not only new papers below) is new material for the parent.
-                    [(c["key"], hashlib.sha1(json.dumps(c["report"], ensure_ascii=False, sort_keys=True).encode()).hexdigest())
+                    [(c["key"], c["name"], c["fingerprint"], hashlib.sha256(json.dumps(c["report"], ensure_ascii=False, sort_keys=True).encode()).hexdigest())
                      for c in children]]
         return hashlib.sha256(json.dumps(material, ensure_ascii=False).encode()).hexdigest()
 
@@ -282,6 +310,7 @@ class Researcher(threading.Thread):
         records = self.store.research()
         nodes: dict[str, dict] = {}
         plan = []
+        needs_render = False
         client = None if estimate else self.llm()
         scholar = None if estimate else self.scholar()
         reread = int(self.settings.get("research_reread", 6) or 0)
@@ -305,18 +334,41 @@ class Researcher(threading.Thread):
             subtree = below | {p["key"] for p in papers}
             ready = [c for c in kids if c["report"]]
             record = records.get(key, {})
-            fingerprint = self.fingerprint(direct, ready, lang)
+            fingerprint = self.fingerprint(direct, ready, lang, "/".join(names), reread)
             node = {"key": key, "name": name, "path": "/".join(names), "names": names, "subtree": subtree,
                     "paper_total": len(subtree), "fingerprint": fingerprint, "report": None, "papers": direct, "record": record}
             nodes[key] = node
+            if any(c.get("incomplete") for c in kids):
+                node["incomplete"] = True
+                continue
             if not direct and not ready:
+                if record and record.get("status") != "empty":
+                    needs_render = True
+                if record and record.get("status") != "empty" and not estimate:
+                    self.store.save_research(key, status="empty", papers=[], info={"paper_total": 0}, error="")
                 continue
             files = record.get("files", {})
             fresh = (record.get("fingerprint") == fingerprint and record.get("status") == "done"
-                     and Path(files.get("review", "")).is_file() and key not in (force_keys or set())
+                     and key not in (force_keys or set())
                      and not any(c.get("stale") for c in ready))
             if fresh:
-                node["report"], node["papers"] = record["report"], record["papers"]
+                node["report"] = record["report"]
+                cached = {p["key"]: p for p in record["papers"]}
+                for paper in direct:
+                    paper.update({k: cached[paper["key"]][k] for k in ("openalex_id", "refs")})
+                node["rendered"] = (Path(files.get("review", "")).parent != self.folder(key)
+                                    or not Path(files.get("review", "")).is_file()
+                                    or bool(files.get("map")) != self.settings.get("research_html", True)
+                                    or bool(files.get("map") and not Path(files["map"]).is_file())
+                                    or any(c.get("rendered") for c in ready)
+                                    or any(p[k] != cached[p["key"]].get(k) for p in direct
+                                           for k in ("card_path", "markdown_path")))
+                needs_render |= node["rendered"]
+                if node["rendered"] and not estimate:
+                    files = self.write_review(node, ready, nodes, record["report"], record["info"],
+                                              lang, record["model"], by_key, set(order))
+                    self.store.save_research(key, files=files, papers=[
+                        {k: p.get(k, "") for k in cached[p["key"]]} for p in direct])
                 continue
             node["stale"] = True  # its parent must be redone too (decided here already when only estimating)
             if estimate:
@@ -351,6 +403,7 @@ class Researcher(threading.Thread):
                 if self.cancelled.is_set():
                     self.store.save_research(key, status=previous, error="")
                     continue  # the loop stops at its next check
+                node["incomplete"] = True
                 self.store.save_research(key, status="failed", error=str(error))
                 self.log(f"分类“{name}”综述失败：{error}")
                 if error.auth:
@@ -370,7 +423,7 @@ class Researcher(threading.Thread):
             self.publish()
         if estimate:
             return {"collections": plan, "input": sum(p["input"] for p in plan), "calls": sum(p["calls"] for p in plan),
-                    "scope": len(order), "model": " · ".join(research_model(self.settings)[:2])}
+                    "scope": len(order), "render": needs_render, "model": " · ".join(research_model(self.settings)[:2])}
         if not self.cancelled.is_set():
             self.store.set_value("review_last", time.time())
             self.store.set_value("review_retry", 0)
@@ -380,21 +433,18 @@ class Researcher(threading.Thread):
         return done
 
     def write_review(self, node, ready, nodes, report, info, lang, model, by_key, scope: set[str]) -> dict:
-        folder = self.folder(node["names"])
+        folder = self.folder(node["key"])
         name = safe_name(node["name"])
         review_path, map_path, tracking_path = folder / f"RES_{name}.md", folder / f"MAP_{name}.html", folder / f"TRK_{name}.md"
-        old = node["record"].get("files", {})
-        if old.get("review") and Path(old["review"]).resolve() != review_path.resolve():
-            self.remove_files(old)  # the collection was renamed or moved
         links = {"tracking": relative(tracking_path, folder)}
         if self.settings.get("research_html", True):
             links["map"] = relative(map_path, folder)
         parent = by_key[node["key"]]["data"].get("parentCollection") or ""
         if parent in scope:  # reviewed later in this run (parents come after their sub-collections)
             parent_names = node["names"][:-1]
-            links["parent"] = relative(self.folder(parent_names) / f"RES_{safe_name(parent_names[-1])}.md", folder)
+            links["parent"] = relative(self.folder(parent) / f"RES_{safe_name(parent_names[-1])}.md", folder)
         for child in ready:
-            links["child:" + child["key"]] = relative(self.folder(child["names"]) / f"RES_{safe_name(child['name'])}.md", folder)
+            links["child:" + child["key"]] = relative(self.folder(child["key"]) / f"RES_{safe_name(child['name'])}.md", folder)
         collection = {"key": node["key"], "name": node["name"], "path": node["path"], "paper_total": node["paper_total"]}
         child_rows = [{"key": c["key"], "name": c["name"], "report": c["report"], "paper_total": c["paper_total"]} for c in ready]
         write_text(review_path, render_markdown(collection, report, node["papers"], child_rows, lang=lang, model=model,
@@ -437,18 +487,6 @@ class Researcher(threading.Thread):
                 if paper["key"] in node["subtree"]:
                     result.setdefault(paper["key"], paper)
         return list(result.values())
-
-    @staticmethod
-    def remove_files(files: dict):
-        for path in files.values():
-            target = Path(path)
-            if target.name.startswith(("RES_", "MAP_", "TRK_")) and target.is_file():
-                try:
-                    target.unlink()
-                    if not any(target.parent.iterdir()):
-                        target.parent.rmdir()
-                except OSError:
-                    pass
 
     def write_index(self, order: list[str], path_of):
         """Top-level index for AI agents: the collection tree with each review's keywords and overview."""
@@ -493,7 +531,7 @@ class Researcher(threading.Thread):
         client, scholar = self.llm(), self.scholar()
         lang = self.settings.get("summary_language", "zh")
         library = [i for i in zotero.rows("items") if i.get("data", {}).get("itemType") not in SKIP_TYPES]
-        library_dois = {normalize_doi(i["data"].get("DOI")) for i in library} - {""}
+        library_dois = {item_doi(i["data"]) for i in library} - {""}
         library_titles = {normalize_title(i["data"].get("title")) for i in library} - {""}
         records = self.store.research()
         window = int(self.settings.get("tracking_window_days", 180))
@@ -549,12 +587,12 @@ class Researcher(threading.Thread):
                 total += len(result["items"])
                 self.log(f"分类“{name}”新文献追踪：候选 {result['stats']['candidates']} 篇，推荐 {len(result['items'])} 篇。")
             latest[key] = runs[0]["items"] if runs else []
-            kids = [(path_of(c)[-1], relative(self.folder(path_of(c)) / f"TRK_{safe_name(path_of(c)[-1])}.md", self.folder(names)),
+            kids = [(path_of(c)[-1], relative(self.folder(c) / f"TRK_{safe_name(path_of(c)[-1])}.md", self.folder(key)),
                      latest.get(c, [])) for c in children.get(key, [])]
             if not runs and not any(items for _, _, items in kids):
                 continue
             review_file = records.get(key, {}).get("files", {}).get("review", "")
-            folder = self.folder(names)
+            folder = self.folder(key)
             write_text(folder / f"TRK_{safe_name(name)}.md", render_tracking(
                 {"key": key, "name": name, "path": "/".join(names)}, runs[:6], lang=lang,
                 review_file=relative(Path(review_file), folder) if review_file else "", children=kids))

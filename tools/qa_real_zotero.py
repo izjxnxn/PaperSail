@@ -184,7 +184,7 @@ def main():
         zf.writestr("manifest.json", json.dumps({"manifest_version": 2, "name": "MinerU Isolated QA", "version": "2.0",
             "applications": {"zotero": {"id": "mineru-qa@local.zotero", "update_url": "https://updates.invalid/mineru-qa.json", "strict_min_version": "9.0", "strict_max_version": "10.0.*"}}}))
         zf.writestr("bootstrap.js", HARNESS)
-    executable = Path(os.environ["MINERU_ZOTERO_QA_EXE"]) if os.environ.get("MINERU_ZOTERO_QA_EXE") else next((p for p in [Path("C:/Program Files/Zotero/zotero.exe"), Path("D:/SoftCenters/Zotero/zotero.exe"),
+    executable = Path(os.environ["MINERU_ZOTERO_QA_EXE"]) if os.environ.get("MINERU_ZOTERO_QA_EXE") else next((p for p in [Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Zotero/zotero.exe",
                                    Path(os.environ.get("LOCALAPPDATA", "")) / "Zotero/zotero.exe"] if p.is_file()), None)
     if executable is None:
         raise RuntimeError("Zotero executable not found")

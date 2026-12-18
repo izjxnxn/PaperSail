@@ -15,12 +15,19 @@ from pathlib import Path
 from .clients import ServiceError, ZoteroClient, file_url_to_path, is_markdown_attachment, is_summary_attachment, safe_message
 from .config import BRIDGE_MIN_PROTOCOL
 from .llm import LLMClient
-from .markdown import fallback_base, markdown_filename, unique_path, write_text
-from .summary import Cancelled, card_words, fit_card, note_html, render_card, summarize
+from .markdown import fallback_base, markdown_filename, publish_file, write_text
+from .summary import Cancelled, SECTIONS, card_words, note_html, render_card, summarize
 
 AUTHOR_TYPES = {"author", "inventor", "programmer", "artist", "presenter", "director", "interviewee", "cartographer"}
 INDEX_MD, INDEX_JSONL = "AI总结索引.md", "ai_summaries.jsonl"
 OLD_PLUGIN = "Zotero 中的插件需要更新（设置页 → 安装/更新 Zotero 插件），更新后自动继续"
+
+
+def request_meta(settings, *, auto=False):
+    provider = settings.get("llm_provider", "")
+    return {"auto": auto, "destination": [provider, settings.get("llm_bases", {}).get(provider, ""),
+                                          settings.get("llm_models", {}).get(provider, "")],
+            "approved": not auto or settings.get("summary_ready", False)}
 
 
 def paper_meta(item: dict, markdown: Path) -> dict:
@@ -74,11 +81,18 @@ def relative_markdown(meta: dict, card_folder: Path | None) -> str:
         return target.as_uri()
 
 
-def write_index(store, output_root: Path) -> None:
+def write_index(store, output_root: Path, *, include="") -> None:
     """A compact library-wide index an AI agent can scan first, before opening single cards or full texts."""
+    with store.index_lock:
+        _write_index(store, output_root, include)
+
+
+def _write_index(store, output_root, include):
     entries = []
     for job in store.summaries().values():
-        if job["stage"] != "done" or not job["card"] or not Path(job["meta"].get("summary_path", "")).name.upper().startswith("SUM_"):
+        if job["stage"] != "done" and not (job["stage"] == "export" and job["key"] == include):
+            continue
+        if not job["card"] or not Path(job["meta"].get("summary_path", "")).name.upper().startswith("SUM_"):
             continue
         meta, card = job["meta"], job["card"]
         entries.append({"zotero_key": job["key"], "title": meta.get("title", ""), "authors": meta.get("authors", []),
@@ -180,7 +194,8 @@ class Summarizer(threading.Thread):
             if job["stage"] == "done" and job["card"] and path and not Path(path).name.upper().startswith("SUM_"):
                 self.store.update_summary(job["key"], stage="attach", resume_stage="attach", file="", next_try=0,
                                           progress="总结已生成但尚未加入 Zotero，正在补加（不再调用大模型）")
-            elif job["stage"] == "done" and job["card"] and job["result_key"] and "pdf_key" not in job["meta"]:
+            elif (job["stage"] == "done" and job["card"] and job["result_key"]
+                  and not job["meta"].get("format_version") and "pdf_key" not in job["meta"]):
                 # Cards from 2.1–2.3.1 lack the PDF/full-text links: rebuild from the saved text and replace the file.
                 self.store.update_summary(job["key"], stage="attach", resume_stage="attach", file="", next_try=0,
                                           meta=dict(job["meta"], replace_key=job["result_key"]),
@@ -223,7 +238,8 @@ class Summarizer(threading.Thread):
             self.zotero = self.zotero_factory(self.settings["zotero_port"], self.bridge_token)
         elif action == "enqueue":
             # The window only offers papers without a card, so an earlier finished summary was deleted: redo it.
-            count = sum(self.store.enqueue_summary(key, title, again=True) for key, title in data)
+            count = sum(self.store.enqueue_summary(key, title, again=True, meta=request_meta(self.settings))
+                        for key, title in data)
             self.log(f"已将 {count} 篇论文加入 AI 总结队列（{self.settings['llm_provider']}，"
                      f"{'精读全文' if self.settings['summary_depth'] == 'deep' else '快速通读'}）。")
             self.emit("summaries", None)
@@ -237,11 +253,9 @@ class Summarizer(threading.Thread):
     def process_one(self):
         if self.stopping.is_set():
             return
-        now = time.time()
-        jobs = [j for j in self.store.summaries().values() if j["stage"] in ("queued", "attach") and j["next_try"] <= now]
-        if not jobs:
+        job = self.store.next_task("summaries")
+        if not job:
             return
-        job = min(jobs, key=lambda j: (j["stage"] != "attach", j["created"]))
         self.reading_steps = (0, 1, time.monotonic())
         self.reading = job["key"] if job["stage"] == "queued" else ""
         try:
@@ -249,15 +263,15 @@ class Summarizer(threading.Thread):
         except Cancelled:
             return  # stopped in the window, which already removed the job and logged it
         except Exception as error:
-            current = self.store.summaries().get(job["key"])
-            if not current or current["stage"] not in ("queued", "attach"):
+            current = self.store.statuses("summaries", [job["key"]]).get(job["key"])
+            if not current or current["stage"] not in ("queued", "attach", "export"):
                 return
             attempt = job["attempts"] + 1
             message = safe_message(str(error) or type(error).__name__, self.keys.get(self.settings["llm_provider"], ""))
             if isinstance(error, ServiceError) and error.retryable and attempt <= 3:
                 self.store.update_summary(job["key"], attempts=attempt, error=message, next_try=time.time() + 60 * attempt)
             else:
-                self.store.update_summary(job["key"], stage="failed", resume_stage=job["stage"], error=message, attempts=attempt)
+                self.store.update_summary(job["key"], stage="failed", resume_stage=current["stage"], error=message, attempts=attempt)
             self.log(f"AI 总结失败：{job['title']}：{message}")
         finally:
             self.reading = ""
@@ -271,8 +285,14 @@ class Summarizer(threading.Thread):
         key = job["key"]
         if job["stage"] == "queued":
             provider = self.settings["llm_provider"]
+            approval = job["meta"]
+            if (approval.get("destination") != request_meta(self.settings)["destination"]
+                    or not approval.get("approved")
+                    or (approval.get("auto") and not self.settings.get("summary_auto"))):
+                raise ServiceError("历史任务、服务商变化或自动总结未获授权，请勾选论文后确认重试总结。")
             if not self.keys.get(provider) and provider != "ollama":
-                self.store.update_summary(key, progress="等待在设置中填写大模型 API Key", next_try=time.time() + 30)
+                self.store.update_summary(key, progress="等待在设置中填写大模型 API Key", next_try=time.time() + 30,
+                                          meta=dict(approval, approved=False))
                 return
             if not self._plugin_ready(key):
                 return
@@ -294,7 +314,8 @@ class Summarizer(threading.Thread):
                         break
             if markdown is None:
                 raise ServiceError("条目还没有可读取的 Markdown 全文，请先转换。")
-            meta = dict(paper_meta(item, markdown), **attachment_links(children, item))
+            meta = dict(paper_meta(item, markdown), **attachment_links(children, item),
+                        format_version=2, language=self.settings["summary_language"])
             client = self.client()
             self._progress(key, f"正在阅读（{client.display}）…")
             card, usage = summarize(client, meta, markdown.read_text(encoding="utf-8", errors="replace"),
@@ -305,21 +326,26 @@ class Summarizer(threading.Thread):
                                     vision=self.settings.get("summary_vision", False),
                                     vision_max=self.settings.get("summary_vision_max", 30), base_dir=markdown.parent,
                                     log=lambda text: self._progress(key, text), step=self._step,
-                                    cancelled=lambda: key not in self.store.summaries())
+                                    cancelled=lambda: self.stopping.is_set() or not self.store.summary_active(key, job["created"]))
             meta["figures_viewed"] = usage.get("images", 0)
-            seen = f"，看图 {meta['figures_viewed']} 张" if meta["figures_viewed"] else ""
-            if key not in self.store.summaries():
+            meta["usage"] = usage
+            seen = f"，实际请求 {usage['requests']} 次"
+            if "available" in usage:
+                seen += f"，图片可用 {usage['available']} 张，模型看图 {meta['figures_viewed']} 张，忽略 {usage['ignored']} 张"
+            if not self.store.summary_active(key, job["created"]):
                 return  # cancelled while the model was reading
             stem = markdown.stem
             base = stem[3:] if stem.upper().startswith("MD_") else fallback_base(meta["creator"], meta["title"], markdown.name)
             name = markdown_filename(base, prefix="SUM_")
             output_root = Path(self.settings["output_root"])
             if self.settings["storage_mode"] == "link":
-                target = unique_path(output_root, name, key)
+                meta["markdown_rel"] = relative_markdown(meta, output_root)
+                target = publish_file(output_root, name, key, text=render_card(meta, card, meta["language"], client.display))
             else:
                 target = self.work_dir / key / name
-            meta["markdown_rel"] = relative_markdown(meta, target.parent if self.settings["storage_mode"] == "link" else None)
-            write_text(target, render_card(meta, card, self.settings["summary_language"], client.display))
+                meta["markdown_rel"] = relative_markdown(meta, None)
+                write_text(target, render_card(meta, card, meta["language"], client.display))
+            meta["mode"] = self.settings["storage_mode"]
             self.store.update_summary(key, stage="attach", resume_stage="attach", file=str(target), card=card, meta=meta,
                                       model=client.display, attempts=0, error="", next_try=0,
                                       progress=f"已生成（{usage['calls']} 次调用{seen}，输入约 {usage['input']} / 输出 {usage['output']} tokens）")
@@ -339,34 +365,33 @@ class Summarizer(threading.Thread):
                     children = [c for c in self.zotero.children(key)
                                 if c["data"].get("itemType") == "attachment" and not c["data"].get("deleted")]
                     job["meta"].update(attachment_links(children, self.zotero.item(key)))
-                limit = self.settings.get("summary_max_words", 3000)
-                if limit and card_words(job["card"]) > limit:
-                    try:
-                        client = self.client()
-                        job["card"] = fit_card(lambda prompt: client.chat("你是严谨的科研文献编辑。", prompt)[0], job["card"],
-                                               self.settings["summary_language"], limit, lambda text: self._progress(key, text))
-                    except ServiceError:
-                        job["card"] = fit_card(None, job["card"], self.settings["summary_language"], limit)
-                    self.store.update_summary(key, card=job["card"])
+                # Migration never edits the text or calls a provider.
+                job["meta"].setdefault("language", "en" if set(job["card"]["sections"]) & set(SECTIONS["en"]) else "zh")
+                job["meta"]["format_version"] = 2
                 markdown = job["meta"].get("markdown_name", "")
                 stem = Path(markdown).stem
                 base = stem[3:] if stem.upper().startswith("MD_") else \
                     fallback_base(job["meta"].get("creator", ""), job["meta"].get("title", ""), markdown)
                 name = markdown_filename(base, prefix="SUM_")
-                target = unique_path(output_root, name, key) if self.settings["storage_mode"] == "link" \
-                    else self.work_dir / key / name
-                job["meta"]["markdown_rel"] = relative_markdown(
-                    job["meta"], target.parent if self.settings["storage_mode"] == "link" else None)
-                self.store.update_summary(key, meta=job["meta"])
-                write_text(target, render_card(job["meta"], job["card"], self.settings["summary_language"], job["model"]))
-            mode = "link" if target.parent.resolve() == output_root.resolve() else "import"
-            lang = self.settings["summary_language"]
+                job["meta"]["mode"] = mode = self.settings["storage_mode"]
+                job["meta"]["markdown_rel"] = relative_markdown(job["meta"], output_root if mode == "link" else None)
+                text = render_card(job["meta"], job["card"], job["meta"]["language"], job["model"])
+                if mode == "link":
+                    target = publish_file(output_root, name, key, text=text)
+                else:
+                    target = self.work_dir / key / name
+                    write_text(target, text)
+                self.store.update_summary(key, meta=job["meta"], file=str(target))
+            mode = job["meta"].get("mode") or ("import" if target.is_relative_to(self.work_dir) else "link")
+            lang = job["meta"].get("language", self.settings["summary_language"])
             replace = job["meta"].get("replace_key", "")
             # When refreshing an existing card the earlier note stays; do not add a second one.
             note = note_html(job["meta"], job["card"], lang) if self.settings["summary_note"] and not replace else ""
             result = self.zotero.bridge("attach", kind="summary", parent_key=key, file=str(target), mode=mode,
                                         title=target.stem, replace_key=replace, note_html=note)
-            final = Path(result.get("path") or target)
+            if not result.get("path") or not Path(result["path"]).is_file():
+                raise ServiceError("未能确认总结附件路径，已保留卡片，请检查后重试。")
+            final = Path(result["path"])
             if not final.name.upper().startswith("SUM_"):
                 # Only an outdated plugin answers a summary request with the paper's Markdown.
                 self.store.update_summary(key, file=str(target), progress=OLD_PLUGIN, next_try=time.time() + 30)
@@ -374,18 +399,30 @@ class Summarizer(threading.Thread):
             meta = dict(job["meta"], summary_path=str(final))
             meta.pop("replace_key", None)
             progress = "条目已有 AI 总结，未重复添加" if result.get("skipped") else "已添加到 Zotero：" + final.name
-            if not result.get("skipped") and mode == "import" and self.settings["export_copy"]:
-                output_root.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(target, unique_path(output_root, target.name, key))
-            if mode == "import":
-                shutil.rmtree(self.work_dir / key, ignore_errors=True)
-            self.store.update_summary(key, stage="done", result_key=result.get("key", ""),
+            meta.update(mode=mode, language=lang, format_version=2,
+                        export=not result.get("skipped") and mode == "import" and self.settings["export_copy"])
+            self.store.update_summary(key, stage="export", resume_stage="export", result_key=result.get("key", ""),
                                       note_key=result.get("note_key", "") or job["note_key"],
-                                      meta=meta, progress=progress, error="")
+                                      meta=meta, progress=progress, error="", attempts=0)
+            job.update(stage="export", meta=meta)
+        if job["stage"] == "export":
+            meta = job["meta"]
+            final = Path(meta["summary_path"])
+            output_root = Path(self.settings["output_root"])
+            if meta["export"] and not meta.get("exported"):
+                conversion = self.store.statuses("jobs", [key]).get(key, {})
+                copy_path = conversion.get("exported")
+                exported_meta = dict(meta, markdown_rel="")
+                if (copy_path and Path(copy_path).is_file()
+                        and meta.get("markdown_key") == conversion.get("result_key")):
+                    exported_meta["markdown_rel"] = relative_markdown({"markdown_path": copy_path}, output_root)
+                content = render_card(exported_meta, job["card"], meta["language"], job["model"])
+                meta["exported"] = str(publish_file(output_root, final.name, key, text=content))
+                self.store.update_summary(key, meta=meta)
+            write_index(self.store, output_root, include=key)
+            self.store.update_summary(key, stage="done", resume_stage="done", error="")
+            if meta["mode"] == "import":
+                shutil.rmtree(self.work_dir / key, ignore_errors=True)
             self.store.set_selected(key, False)
-            try:
-                write_index(self.store, output_root)
-            except OSError as error:
-                self.log("更新 AI 总结索引失败：" + str(error))
             self.log("AI 总结已添加到 Zotero：" + final.name)
             self.emit("summary_attached", key)

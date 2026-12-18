@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import logging
+import shutil
+import tempfile
 import os
 import re
 import unicodedata
@@ -20,7 +23,8 @@ IMAGE_TYPES = {
     ".tif": "image/tiff", ".tiff": "image/tiff",
 }
 MD_IMAGE = re.compile(r"!\[(?P<alt>[^\]\n]*)\]\(\s*(?P<target><[^>\n]+>|[^)\s]+)(?P<title>\s+(?:\"[^\"\n]*\"|'[^'\n]*'))?\s*\)")
-HTML_IMAGE = re.compile(r"(?P<head><img\b[^>]*?\bsrc\s*=\s*)(?P<quote>[\"']?)(?P<target>[^\"'\s>]+)(?P=quote)", re.IGNORECASE)
+HTML_IMAGE = re.compile(r"(?P<head><img\b[^>]*?\bsrc\s*=\s*)(?P<quote>[\"']?)"
+                        r"(?P<html_target>[^\"'\s>]+)(?P=quote)(?P<tail>[^>]*>)", re.IGNORECASE)
 
 
 def check_pdf(path: Path) -> tuple[int, int]:
@@ -34,6 +38,11 @@ def check_pdf(path: Path) -> tuple[int, int]:
         if b"%PDF-" not in stream.read(1024):
             raise ServiceError("附件内容不是有效的 PDF 文件。")
     return stat.st_size, stat.st_mtime_ns
+
+
+def fingerprint(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def page_count(path: Path) -> int | None:
@@ -130,10 +139,10 @@ def embed_images(text: str, load) -> tuple[str, int, int]:
         return f"![{match.group('alt')}]({uri}{match.group('title') or ''})"
 
     def html(match: re.Match) -> str:
-        uri = resolve(match.group("target"))
+        uri = resolve(match.group("html_target"))
         if not uri:
             return match.group(0)
-        return f'{match.group("head")}"{uri}"'
+        return f'{match.group("head")}"{uri}"{match.group("tail")}'
 
     text = MD_IMAGE.sub(markdown, text)
     text = HTML_IMAGE.sub(html, text)
@@ -167,7 +176,11 @@ def markdown_from_zip(archive: Path) -> tuple[str, int, int]:
                     return None
                 return zf.read(info)
 
-            return embed_images(text, load)
+            result, embedded, missing = embed_images(text, load)
+            body = HTML_IMAGE.sub("", MD_IMAGE.sub("", result)).strip()
+            if not body and not embedded and "data:image/" not in result:
+                raise ServiceError("解析结果正文为空，未添加附件。请核对 PDF 后重新解析。", resume_stage="queued")
+            return result, embedded, missing
     except (zipfile.BadZipFile, RuntimeError, KeyError) as error:
         raise ServiceError("下载的结果不是有效的 ZIP 压缩包，将重新下载。", retryable=True, resume_stage="download") from error
 
@@ -195,4 +208,33 @@ def unique_path(directory: Path, filename: str, owner_key: str) -> Path:
     if not target.exists():
         return target
     stem, suffix = target.stem, target.suffix
-    return directory / f"{stem}_{owner_key}{suffix}"
+    target = directory / f"{stem}_{owner_key}{suffix}"
+    number = 2
+    while target.exists():
+        target = directory / f"{stem}_{owner_key}_{number}{suffix}"
+        number += 1
+    return target
+
+
+def publish_file(directory: Path, filename: str, key: str, *, source: Path = None, text: str = None) -> Path:
+    """Write in the destination directory, then publish exclusively even if another writer wins the name."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=".zmt-", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        if source is not None:
+            shutil.copyfile(source, temporary)
+        else:
+            temporary.write_text(text, encoding="utf-8", newline="\n")
+        while True:
+            target = unique_path(directory, filename, key)
+            try:
+                if os.name == "nt":
+                    temporary.rename(target)  # Windows rename refuses an existing destination
+                else:
+                    os.link(temporary, target)
+                return target
+            except FileExistsError:
+                continue
+    finally:
+        temporary.unlink(missing_ok=True)

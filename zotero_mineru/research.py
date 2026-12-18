@@ -25,7 +25,7 @@ from .clients import ServiceError
 from .llm import ContextTooLong
 from .summary import HEADING, clean_markdown, estimate_tokens
 
-PROMPT_VERSION = 1
+PROMPT_VERSION = 2
 LANGUAGE = {"zh": "简体中文", "en": "English"}
 SYSTEM = """你是一名资深的科研综述专家，擅长梳理一个研究方向的文献脉络。你将阅读一个文献分类中的资料（论文的 AI 总结卡片、摘要或题录，子分类的研究综述），以及论文之间的引用关系，为这个分类撰写研究综述。综述保存在文献库中，供研究者和 AI 检索助手快速了解这个方向的研究对象、研究地图、研究脉络和研究进展，因此必须准确、具体、有依据。
 
@@ -117,7 +117,7 @@ LABELS = {
 BASIS = {"zh": {"card": "AI 总结卡片", "abstract": "仅摘要", "meta": "仅题录"},
          "en": {"card": "AI card", "abstract": "abstract only", "meta": "metadata only"}}
 # Not \b: Chinese characters count as word characters, and models write "P3把…" or "向P5".
-CODE = re.compile(r"(?<![A-Za-z0-9])([PCG])(\d{1,3})(?![0-9A-Za-z])")
+CODE = re.compile(r"(?<![A-Za-z0-9])([PCG])(\d+)(?![0-9A-Za-z])")
 FRONT_MATTER = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
 METHOD_HEADING = re.compile(r"method|formulation|model|theor|framework|approach|governing|方法|模型|理论|公式", re.IGNORECASE)
 CONCLUSION_HEADING = re.compile(r"conclu|summary|closing|remarks|结论|总结|结语", re.IGNORECASE)
@@ -260,7 +260,14 @@ def normalize_report(data: dict, valid: set[str]) -> dict:
             source, target = _codes(link.get("from"), valid), _codes(link.get("to"), valid)
             if source and target and source[0] != target[0]:
                 report["links"].append({"from": source[0], "to": target[0], "relation": text(link.get("relation"))})
-    return report
+    def validate(value):
+        if isinstance(value, str):
+            return CODE.sub(lambda m: m[0] if m[0] in valid else "[无效引用]", value)
+        if isinstance(value, list):
+            return [validate(v) for v in value]
+        return {k: validate(v) for k, v in value.items()}
+
+    return validate(report)
 
 
 def parse_json(text: str):
@@ -278,7 +285,7 @@ def parse_json(text: str):
         return json.loads(re.sub(r",\s*([}\]])", r"\1", body))  # trailing commas are the most common slip
 
 
-def ask_json(call, prompt: str, valid: set[str], log) -> dict:
+def ask_json(call, prompt: str, valid: set[str], log, *, evidence=None) -> dict:
     answer = call(prompt)
     try:
         data = parse_json(answer)
@@ -291,6 +298,8 @@ def ask_json(call, prompt: str, valid: set[str], log) -> dict:
             raise ServiceError("大模型没有按要求输出 JSON 格式的综述，可换用更强的模型后重试。", retryable=True) from None
     if not isinstance(data, dict):
         raise ServiceError("大模型输出的 JSON 结构不正确。", retryable=True)
+    if evidence is not None and isinstance(data.get("evidence"), list):
+        evidence.extend(data["evidence"])
     report = normalize_report(data, valid)
     if not report["overview"] and not report["branches"]:
         raise ServiceError("大模型输出的综述缺少概述和研究地图，可换用更强的模型后重试。", retryable=True)
@@ -313,7 +322,8 @@ def review_prompt(path: str, lang: str, mode: str, papers: list[dict], children:
     if papers:
         known = "；".join(f"{a} 引用了 {b}" for a, b in edges) if edges else "（未获取到这些论文之间的引用关系）"
         lines += ["", "已知引用关系（来自 OpenAlex 文献数据库）：" + known]
-    lines += ["", SCHEMA, "", RULES[mode], ""]
+    lines += ["", SCHEMA, "", RULES[mode],
+              "定量结论须标注材料编号、原文小节和可查短语。材料不足时标注待核实，禁止编造证据。", ""]
     for code, block in children:
         lines += [block, ""]
     for paper in papers:
@@ -333,6 +343,30 @@ def group_papers(papers: list[dict], budget: int) -> list[list[dict]]:
     if current:
         groups.append(current)
     return groups
+
+
+def locate_evidence(rows: list, papers: list[dict]) -> list[dict]:
+    """Keep only short, verbatim spans located in the named paper. This does not verify the claim."""
+    found = []
+    for paper in papers:
+        quotes = [str(row.get("quote") or "").strip() for row in rows
+                  if isinstance(row, dict) and row.get("code") == paper["code"]]
+        if not quotes:
+            continue
+        try:
+            text = Path(paper["markdown_path"]).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for quote in dict.fromkeys(quotes):
+            if not 8 <= len(quote) <= 180 or "\n" in quote:
+                continue
+            start = text.find(quote)
+            if start < 0:
+                continue
+            section = next((m[1].strip()[:100] for m in reversed(list(HEADING.finditer(text, 0, start)))), "")
+            found.append(dict(key=paper["key"], code=paper["code"], line=text.count("\n",0,start)+1,
+                              section=section, quote=quote))
+    return found
 
 
 def key_papers(report: dict, papers: list[dict], count: int) -> list[dict]:
@@ -364,8 +398,35 @@ def review(call, *, path: str, lang: str, papers: list[dict], children: list[dic
 
     while True:
         try:
-            material = estimate_tokens("\n".join(paper_block(p, lang) for p in papers))
-            if mode == "leaf" and material > budget and len(papers) > 1:
+            blocks = [(c, child_block(c, child)) for c, child in child_codes]
+            material = sum(estimate_tokens(paper_block(p, lang)) for p in papers)
+            material += sum(estimate_tokens(block) for _, block in blocks)
+            if children and material > budget and len(children) + len(papers) > 1:
+                groups, size = [[]], 0
+                for code, item, tokens in ([(c, b, estimate_tokens(b)) for c, b in blocks] +
+                                          [(p["code"], p, estimate_tokens(paper_block(p, lang))) for p in papers]):
+                    if groups[-1] and size + tokens > budget:
+                        groups.append([])
+                        size = 0
+                    groups[-1].append((code, item))
+                    size += tokens
+                info["groups"] = len(groups)
+                index = [f"{c}：{child['name']}" for c, child in child_codes]
+                index.extend(f"{p['code']}：{p['title']}" for p in papers)
+                partial = [("", "原编号对照（只引用下列 P 和 C 编号）：\n" + "\n".join(index))]
+                for n, group in enumerate(groups, 1):
+                    local = {code for code, _ in group}
+                    direct = [item for c, item in group if c.startswith("P")]
+                    children_in_group = [(c, item) for c, item in group if c.startswith("C")]
+                    group_edges = [(a, b) for a, b in edges if {a, b} <= local]
+                    log(f"分组综述第 {n}/{len(groups)} 组…")
+                    prompt = review_prompt(path, lang, "parent" if children_in_group else "leaf",
+                                           direct, children_in_group, group_edges)
+                    part = ask_json(call, prompt, local, log)
+                    partial.append(("", child_block(f"G{n}", {"name": "、".join(c for c, _ in group),
+                                                              "report": part}, with_codes=True)))
+                report = ask_json(call, review_prompt(path, lang, "parent", [], partial, []), valid, log)
+            elif mode == "leaf" and material > budget and len(papers) > 1:
                 groups = group_papers(papers, budget)
                 info["groups"] = len(groups)
                 partial = []
@@ -383,13 +444,12 @@ def review(call, *, path: str, lang: str, papers: list[dict], children: list[dic
                 report = ask_json(call, review_prompt(path, lang, "groups", [], blocks, []), valid, log)
             else:
                 log(f"正在阅读 {len(papers)} 篇论文资料" + (f"和 {len(children)} 个子分类综述" if children else "")
-                    + f"（约 {material + sum(estimate_tokens(child_block(c, ch)) for c, ch in child_codes)} tokens），撰写研究综述…")
-                blocks = [(code, child_block(code, child)) for code, child in child_codes]
+                    + f"（约 {material} tokens），撰写研究综述…")
                 report = ask_json(call, review_prompt(path, lang, mode, papers, blocks, edges), valid, log)
             break
         except ContextTooLong:
-            size = min(budget, estimate_tokens("\n".join(paper_block(p, lang) for p in papers)))
-            if mode != "leaf" or size <= 6000 or len(papers) < 2:
+            size = min(budget, material)
+            if size <= 6000 or len(papers) + len(children) < 2:
                 raise
             budget = size // 2
             log(f"资料超过模型上下文长度，改为每组约 {budget} tokens 分组综述后合并。")
@@ -406,9 +466,14 @@ def review(call, *, path: str, lang: str, papers: list[dict], children: list[dic
             excerpts.append(f"<paper code=\"{paper['code']}\">\n{excerpt(text)}\n</paper>")
         index = "\n".join(f"{p['code']}：{paper_label(p)}，{p.get('title', '')}" for p in papers)
         try:
-            checked = ask_json(call, CHECK.format(path=path, language=LANGUAGE[lang], index=index, excerpts="\n\n".join(excerpts),
-                                                  draft=json.dumps(report, ensure_ascii=False, indent=1)), valid, log)
-            report = checked
+            evidence = []
+            prompt = CHECK.format(path=path, language=LANGUAGE[lang], index=index, excerpts="\n\n".join(excerpts),
+                                  draft=json.dumps(report, ensure_ascii=False, indent=1))
+            prompt += ('\n定量结论给出论文编号、原文小节和短语，无依据时标注待核实。'
+                       '另在 JSON 根节点增加 evidence 数组，每项形如 {"code":"P1","quote":"原文中的连续短语"}。'
+                       '只引用本次回读原文，每段 8 至 180 个字符，不要翻译，找不到则返回空数组。')
+            report = ask_json(call, prompt, valid, log, evidence=evidence)
+            info["evidence"] = locate_evidence(evidence, chosen)
             info["reread"] = len(excerpts)
         except ContextTooLong:
             log("回读原文超过模型上下文长度，保留初稿。")
@@ -575,7 +640,7 @@ def render_markdown(collection: dict, report: dict, papers: list[dict], children
                   f"| | {L['year']} | {L['author']} | {L['paper_title']} | {L['source']} | {L['basis']} | {L['open']} |",
                   "|---|---|---|---|---|---|---|"]
         for paper in papers:
-            opens = [f"[Zotero](zotero://select/library/items/{paper['key']})"]
+            opens = [f"[Zotero · {paper['key']}](zotero://select/library/items/{paper['key']})"]
             if paper.get("card_path"):
                 opens.append(f"[{'总结' if lang == 'zh' else 'card'}]({file_link(paper['card_path'])})")
             if paper.get("markdown_path"):
@@ -586,6 +651,16 @@ def render_markdown(collection: dict, report: dict, papers: list[dict], children
                      paper.get("venue") or "", BASIS[lang][paper["source"]], " ".join(opens)]
             lines.append("| " + " | ".join(str(c).replace("|", "｜").replace("\n", " ") for c in cells) + " |")
         lines.append("")
+    if info.get("reread"):
+        zh = lang == "zh"
+        lines += ["## " + ("回读原文定位" if zh else "Source locations"), "",
+                  ("只核对短语在 Markdown 中的位置。定量结论仍需回查原 PDF。" if zh else
+                   "Only verbatim matches are listed. Verify quantitative claims against the PDF."), ""]
+        for row in info.get("evidence", []):
+            text = row["quote"].replace(chr(96), "ˋ")
+            lines.append(f"- {row['code']} · {row['key']} · {row['section']} · L{row['line']}  " + chr(96) + text + chr(96))
+        if not info.get("evidence"):
+            lines.append("没有可定位的原文短语，待人工核实。" if zh else "No matching passage. Manual review required.")
     return "\n".join(lines).rstrip() + "\n"
 
 

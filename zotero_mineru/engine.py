@@ -10,9 +10,9 @@ import uuid
 from pathlib import Path
 
 from .clients import TRANSLATION, MinerUClient, ServiceError, ZoteroClient, is_markdown_attachment, safe_message
-from .config import BRIDGE_MIN_PROTOCOL, BRIDGE_PROTOCOL, BRIDGE_TRASH_PROTOCOL
+from .config import BRIDGE_MIN_PROTOCOL, BRIDGE_PROTOCOL, BRIDGE_TRANSLATION_PROTOCOL, BRIDGE_TRASH_PROTOCOL
 from .markdown import (check_pdf, fallback_base, join_parts, markdown_filename, markdown_from_zip, page_count,
-                       page_ranges, unique_path, write_text)
+                       page_ranges, fingerprint, publish_file, write_text)
 from .store import ACTIVE, CLOUD, STATES, Store
 
 MAX_CLOUD_JOBS = 3
@@ -42,6 +42,8 @@ def summary_label(job: dict) -> str:
         return "失败，待重试"
     if job["stage"] == "attach":
         return "添加到 Zotero"
+    if job["stage"] == "export":
+        return "保存副本和索引"
     if "插件需要更新" in progress:
         return "待更新插件"
     if job["error"]:
@@ -54,7 +56,7 @@ def choose_pdf(paper: dict) -> dict | None:
         translated = any(TRANSLATION.search(pdf.get(field) or "") for field in ("filename", "title"))
         return (translated, not (paper.get("url") and pdf.get("url") == paper["url"]),
                 pdf.get("date_added") or "")
-    return min(paper["pdfs"], key=rank) if paper["pdfs"] else None
+    return min((p for p in paper["pdfs"] if not rank(p)[0]), key=rank, default=None)
 
 
 class Engine(threading.Thread):
@@ -69,6 +71,7 @@ class Engine(threading.Thread):
         self.stable_seconds = stable_seconds
         self.commands = queue.Queue()
         self.stopping = threading.Event()
+        self.pause_requested = threading.Event()
         self.watching = False
         self.bridge_info: dict = {}
         self.papers: list[dict] = []
@@ -77,6 +80,7 @@ class Engine(threading.Thread):
         self.collections: list[dict] = []
         self.allowed: set[str] = set()
         self.manual: set[str] = set()
+        self.requested = None
         self.observed: dict[str, tuple] = {}
         # Papers queued since the switch was turned on; the switch turns itself off once they have all finished.
         self.batch: set[str] = set()
@@ -90,6 +94,8 @@ class Engine(threading.Thread):
         self.mineru = self.mineru_factory(self.token)
 
     def command(self, action: str, data=None):
+        if action == "pause":
+            self.pause_requested.set()
         self.commands.put((action, data))
 
     def close(self):
@@ -150,6 +156,8 @@ class Engine(threading.Thread):
             self.next_scan = 0
         elif action == "scan":
             self.scan(enqueue=self.watching)
+        elif action == "bridge-check":
+            self._connect_bridge(required=False)
         elif action == "probe":
             self.emit("probe", self.mineru.probe())
         elif action == "start":
@@ -158,6 +166,7 @@ class Engine(threading.Thread):
             if not self.settings["collections"]:
                 raise ServiceError("请先在左侧勾选分类，并在右侧勾选要转换的论文。")
             self._connect_bridge(required=True)
+            self.requested = set(data) if data is not None else None
             self.watching = True
             self.batch = set()
             self.emit("watching", True)
@@ -166,10 +175,21 @@ class Engine(threading.Thread):
         elif action == "pause":
             self.watching = False
             self.manual.clear()
+            self.pause_requested.clear()
             self.emit("watching", False)
             self.log("转换开关已关闭。已提交到云端的任务会保留，再次打开后从原阶段继续。")
+        elif action == "source":
+            key, pdf_key = data
+            job = self.store.statuses("jobs", [key]).get(key, {})
+            if job.get("stage") in ACTIVE and job["stage"] != "queued":
+                self.log("已提交的任务不能更换原 PDF。")
+                return
+            self.store.set_value("pdf:" + key, pdf_key)
+            self.scan(enqueue=self.watching)
         elif action == "choice":
             keys, enabled = data
+            if enabled and self.watching and self.requested is not None:
+                self.requested.update(keys)
             for key in keys:
                 self.store.set_selected(key, enabled)
                 if not enabled:
@@ -177,10 +197,23 @@ class Engine(threading.Thread):
                     self.manual.discard(key)
             self.scan(enqueue=self.watching)
         elif action == "retry":
-            failed = [k for k, j in self.store.jobs().items() if j["stage"] == "failed"]
-            count = self.store.retry_failed()
-            self.manual.update(failed)
-            self.log(f"已重新排队 {count} 个失败任务（从失败前的阶段继续）。")
+            table, requested = data
+            self.scan(enqueue=self.watching)
+            visible = {p["key"] for p in self.papers if p["selected"]}
+            keys = set(requested) & visible
+            from .summarizer import request_meta
+            if table == "translations" and self.settings.get("llm_provider"):
+                from .translation import translation_model
+                approval = {"destination": list(translation_model(self.settings))}
+            else:
+                approval = request_meta(self.settings)
+            restored = self.store.retry_failed(table, keys, approval=approval)
+            if table == "jobs":
+                self.manual.update(restored)
+                for paper in self.papers:
+                    if paper["key"] in restored:
+                        self.store.refresh(paper)
+            self.log(f"已按选择恢复 {len(restored)} 个失败任务。")
             self.publish()
         elif action == "publish":
             self.publish()
@@ -213,8 +246,12 @@ class Engine(threading.Thread):
                 raise ServiceError(text)
             return False
         self.bridge_info = info
+        from .updates import bridge_state
+        self.emit("bridge_info", dict(info))
         self.emit("connection", f"Zotero {info.get('zotero_version', '')} · 插件已连接"
-                  + ("" if info.get("protocol", 0) >= BRIDGE_PROTOCOL else "（双语 PDF 需更新插件）"
+                  + ("（建议更新插件）" if info.get("protocol", 0) >= BRIDGE_PROTOCOL and bridge_state(info)[1] else "")
+                  + ("" if info.get("protocol", 0) >= BRIDGE_PROTOCOL else "（建议更新插件以复核原文）"
+                     if info.get("protocol", 0) >= BRIDGE_TRANSLATION_PROTOCOL else "（双语 PDF 需更新插件）"
                      if info.get("protocol", 0) >= BRIDGE_TRASH_PROTOCOL else "（双语 PDF、删除附件需更新插件）"))
         return True
 
@@ -238,13 +275,18 @@ class Engine(threading.Thread):
             fetched = time.time()
             papers = self.zotero.papers(selected, include_sub, self.collections)
             names = self._names([p["key"] for p in papers]) if bridge and papers else {}
-            jobs = self.store.jobs()
+            keys = [p["key"] for p in papers]
+            jobs = self.store.statuses("jobs", keys)
+            previous = self.store.statuses("summaries", keys)
+            index_changed = False
             allowed = set()
             for paper in papers:
                 if self.stopping.is_set():
                     return
                 key = paper["key"]
-                pdf = choose_pdf(paper)
+                preferred = self.store.get_value("pdf:" + key)
+                pdf = choose_pdf(paper if not preferred else
+                                 {"pdfs": [p for p in paper["pdfs"] if p["key"] == preferred]})
                 paper.update(pdf_key=pdf["key"] if pdf else "", pdf_name=pdf["filename"] if pdf else "",
                              pdf_href=pdf["href"] if pdf else "", selected=self.store.selected(key),
                              status="", detail="")
@@ -253,6 +295,20 @@ class Engine(threading.Thread):
                 job = jobs.get(key)
                 if job:
                     self.store.refresh(paper)
+                card = previous.get(key)
+                if card and card["stage"] == "done" and card["result_key"] and card["updated"] < fetched:
+                    attached = {c["key"] for c in paper.get("summaries", [])}
+                    if card["result_key"] not in attached:
+                        # Only reconcile a positively scanned parent. Do not discard off-scope or undownloaded cards.
+                        if self.store.mark_card_removed(key, card["result_key"], fetched):
+                            index_changed = True
+                if enqueue and self.requested is not None and key not in self.requested:
+                    paper.update(status="未加入本批", detail="仅处理本次确认的论文")
+                    continue
+                if job and job["resume_stage"] in ("attach", "export") and job["stage"] != "done":
+                    if paper["selected"] and job["stage"] in ACTIVE:
+                        allowed.add(key)
+                    continue
                 if paper["markdowns"]:
                     # A Markdown was attached some other way: never convert this paper again.
                     if job and job["stage"] != "done":
@@ -260,8 +316,8 @@ class Engine(threading.Thread):
                     paper.update(status="已有 Markdown", detail="条目已关联 Markdown，跳过转换")
                     continue
                 if not pdf:
-                    paper.update(status="暂无 PDF", detail="已勾选，PDF 加入后转换" if paper["selected"]
-                                 else "条目下还没有 PDF 附件")
+                    paper.update(status="暂无 PDF", detail="指定原文已移除，请右键重新指定" if preferred else
+                                 "只有译文，未选择原文" if paper["pdfs"] else "条目下还没有原文 PDF 附件")
                     continue
                 if not paper["selected"]:
                     paper.update(status="未勾选", detail="勾选后打开“开始转换”开关才会转换")
@@ -278,7 +334,11 @@ class Engine(threading.Thread):
                 if enqueue and self._stable(paper):
                     self.store.enqueue(paper, self.options())
                     allowed.add(key)
+            if index_changed:
+                from .summarizer import write_index
+                write_index(self.store, Path(self.settings["output_root"]))
             self.allowed = allowed
+            self.manual.intersection_update(p["key"] for p in papers if p["selected"])
             if enqueue:
                 self.batch |= allowed
             self.papers, self.scanned_at = papers, fetched
@@ -290,7 +350,7 @@ class Engine(threading.Thread):
         """Turn the switch off once every ticked paper of this batch has finished or failed."""
         if not self.watching:
             return
-        jobs = self.store.jobs()
+        jobs = self.store.statuses("jobs", self.batch | self.allowed)
         if any(j["stage"] in ACTIVE and key in self.allowed for key, j in jobs.items()):
             return
         if any(p.get("settling") for p in self.papers):
@@ -333,19 +393,24 @@ class Engine(threading.Thread):
         return True
 
     def publish(self, scanned: bool = False):
-        jobs = self.store.jobs()
-        summaries = self.store.summaries()
-        translations = self.store.translations()
+        keys = [p["key"] for p in self.papers]
+        jobs = self.store.statuses("jobs", keys)
+        summaries = self.store.statuses("summaries", keys)
+        translations = self.store.statuses("translations", keys)
         rows = []
         for paper in self.papers:
             row = dict(paper)
             row["md_display"] = "、".join(m["filename"] or m["title"] for m in paper["markdowns"]) or paper["md_name"]
             summary = summaries.get(paper["key"])
             row["summaries"] = paper.get("summaries") or self._attached_since_scan(
-                summary, (summary or {}).get("meta", {}).get("summary_path"))
+                summary, (summary or {}).get("summary_path"))
+            row["failed_tasks"] = {kind: j["resume_stage"] for kind, j in
+                                   (("jobs", jobs.get(paper["key"])), ("summaries", summary),
+                                    ("translations", translations.get(paper["key"]))) if j and j["stage"] == "failed"}
+            row["conversion_stage"] = jobs.get(paper["key"], {}).get("stage", "")
             if row["summaries"]:
                 row.update(summary_status="已有总结", summary_detail="、".join(s["filename"] for s in row["summaries"]))
-            elif summary and summary["stage"] == "done" and paper["markdowns"]:
+            elif summary and summary["stage"] in ("done", "removed") and paper["markdowns"]:
                 row.update(summary_status="未总结", summary_detail="上次生成的总结卡片已被删除，可重新生成")
             elif summary:
                 row.update(summary_status=summary_label(summary), summary_detail=summary["error"] or summary["progress"])
@@ -357,7 +422,7 @@ class Engine(threading.Thread):
             row["translations"] = paper.get("translations") or self._attached_since_scan(
                 translation, (translation or {}).get("file"))
             if row["translations"]:
-                warnings = (translation or {}).get("meta", {}).get("warnings") or []
+                warnings = (translation or {}).get("warnings") or []
                 row.update(translation_status="已有双语" + ("（需检查）" if warnings else ""),
                            translation_detail="、".join(t["filename"] for t in row["translations"])
                            + ("；需检查：" + "；".join(warnings) if warnings else ""))
@@ -383,6 +448,10 @@ class Engine(threading.Thread):
                     row.update(status=STATES[stage], detail=job["error"] or job["progress"])
                     if stage in ACTIVE and not (self.watching or paper["key"] in self.manual):
                         row["detail"] = (row["detail"] + " · " if row["detail"] else "") + "打开“开始转换”开关后继续"
+            if "summaries" in row["failed_tasks"]:
+                row.update(summary_status="失败，待重试", summary_detail=summary["error"])
+            if "translations" in row["failed_tasks"]:
+                row.update(translation_status="失败，待重试", translation_detail=translation["error"])
             rows.append(row)
         # "scanned" marks rows that come straight from a Zotero scan (the GUI may then offer to convert new papers).
         self.emit("rows", {"rows": rows, "watching": self.watching, "scanned": scanned})
@@ -428,27 +497,34 @@ class Engine(threading.Thread):
 
     # ------------------------------------------------------------------ job pipeline
     def process_one(self):
-        if self.stopping.is_set():
+        if self.stopping.is_set() or self.pause_requested.is_set():
             return
         permitted = (self.allowed if self.watching else set()) | self.manual
-        jobs = [j for j in self.store.jobs().values() if j["stage"] in ACTIVE and j["key"] in permitted]
+        jobs = self.store.runnable(permitted)
         cloud = sum(j["stage"] in CLOUD for j in jobs)
         now = time.time()
         ready = [j for j in jobs if j["next_try"] <= now and (j["stage"] != "queued" or cloud < MAX_CLOUD_JOBS)]
         if not ready:
             return
         ready.sort(key=lambda j: (j["stage"] == "queued", j["next_try"], j["created"]))
-        job = ready[0]
+        job = self.store.job(ready[0]["key"])
+        if not self.store.selected(job["key"]):
+            self.allowed.discard(job["key"])
+            self.manual.discard(job["key"])
+            return
         try:
             self.advance(job)
         except Exception as error:
             current = self.store.job(job["key"])
             if current is None or current["stage"] not in ACTIVE:
                 return
+            job = current
             attempt = job["attempts"] + 1
             message = safe_message(str(error) or type(error).__name__, self.token)
             if isinstance(error, ServiceError) and error.retryable and attempt <= 6:
-                self.store.update(job["key"], attempts=attempt, error=message + f"（第 {attempt} 次自动重试）",
+                resume = error.resume_stage or job["stage"]
+                self.store.update(job["key"], stage=resume, resume_stage=resume, attempts=attempt,
+                                  error=message + f"（第 {attempt} 次自动重试）",
                                   next_try=time.time() + min(300, 5 * 2 ** (attempt - 1)))
             else:
                 self.store.update(job["key"], stage="failed", resume_stage=getattr(error, "resume_stage", None) or job["stage"],
@@ -467,14 +543,22 @@ class Engine(threading.Thread):
         self.store.update(job["key"], stage=stage, resume_stage=stage, attempts=0, error="", next_try=0, **values)
 
     def _pdf_path(self, job: dict) -> Path:
-        item = self.zotero.item(job["pdf_key"])
+        try:
+            item = self.zotero.item(job["pdf_key"])
+        except ServiceError as error:
+            if not error.retryable:
+                error.resume_stage = "queued"
+            raise
         data = item.get("data", {})
-        if data.get("deleted") or data.get("parentItem") != job["key"]:
+        if (data.get("deleted") or data.get("parentItem") != job["key"] or data.get("contentType") != "application/pdf"
+                or any(TRANSLATION.search(data.get(field) or "") for field in ("filename", "title"))):
             raise ServiceError("原 PDF 已删除或移到其他条目，重试时将重新选择 PDF。", resume_stage="queued")
         path = self.zotero.file_path(job["pdf_key"], item.get("links", {}).get("enclosure", {}).get("href", ""))
         if not path.is_file():
             raise ServiceError("PDF 暂不在本机，等待文件恢复。", retryable=True)
         check_pdf(path)
+        if job["stage"] != "queued" and (not job["source_sha"] or job["source_sha"] != fingerprint(path)):
+            raise ServiceError("原 PDF 已变化或旧任务缺少来源指纹，已保留结果。请核对原文后选择重新提交。", resume_stage="queued")
         return path
 
     def advance(self, job: dict):
@@ -490,14 +574,9 @@ class Engine(threading.Thread):
             pdfs = [c for c in attachments if c["data"].get("contentType") == "application/pdf"
                     and c["data"].get("linkMode") != "linked_url"]
             if not any(c["key"] == job["pdf_key"] for c in pdfs):
-                if not pdfs:
-                    raise ServiceError("条目下已没有 PDF 附件。")
-                chosen = choose_pdf({"url": "", "pdfs": [{"key": c["key"], "filename": c["data"].get("filename", ""),
-                    "title": c["data"].get("title", ""), "url": c["data"].get("url", ""),
-                    "date_added": c["data"].get("dateAdded", "")} for c in pdfs]})
-                self.store.update(key, pdf_key=chosen["key"], pdf_name=chosen["filename"])
-                job = self.store.job(key)
+                raise ServiceError("所选原 PDF 已移除，请重新扫描并确认原文。")
             path = self._pdf_path(job)
+            source_sha = fingerprint(path)
             pages = page_count(path)
             ranges = page_ranges(pages)
             stamp = uuid.uuid4().hex[:12]
@@ -507,20 +586,24 @@ class Engine(threading.Thread):
             for part, url in zip(parts, urls):
                 part["upload_url"] = url
             note = f"（共 {pages} 页，分 {len(parts)} 段解析）" if len(parts) > 1 else ""
-            self._advance_to(job, "upload", batch_id=batch, parts=parts, progress="已创建云端任务" + note)
+            self._advance_to(job, "upload", batch_id=batch, parts=parts, source_sha=source_sha, waits=0,
+                             markdown="", result_key="", exported="", progress="已创建云端任务" + note)
             self.log(f"已提交 MinerU：{job['title']}{note}")
         elif stage == "upload":
             parts = job["parts"]
             rows = self.mineru.results(job["batch_id"])
-            path = None
             for part in parts:
+                if self.pause_requested.is_set() or self.stopping.is_set():
+                    return
                 if part["uploaded"]:
                     continue
                 row = rows.get(part["data_id"], {})
                 if row.get("state") == "failed":
                     raise ServiceError("MinerU 任务失败：" + safe_message(row.get("err_msg", ""), self.token), resume_stage="queued")
                 if row.get("state", "waiting-file") == "waiting-file":
-                    path = path or self._pdf_path(job)
+                    path = self._pdf_path(job)
+                    if self.pause_requested.is_set() or self.stopping.is_set():
+                        return
                     self.mineru.upload(part["upload_url"], path)
                 part["uploaded"] = True
                 self.store.update(key, parts=parts)
@@ -546,85 +629,113 @@ class Engine(threading.Thread):
                 self._advance_to(job, "download", parts=parts, progress="云端解析完成，准备下载")
             elif "waiting-file" in states:
                 # A successful PUT may precede MinerU's background upload scan.
-                if job["attempts"] >= 24:
+                if job["waits"] >= 24:
                     for part, state in zip(parts, states):
                         if state == "waiting-file":
                             part["uploaded"] = False
-                    self.store.update(key, parts=parts)
+                    self.store.update(key, parts=parts, waits=0)
                     raise ServiceError("PDF 已上传但服务端迟迟未接收，点击“重试失败”将重新上传。", resume_stage="upload")
-                self.store.update(key, attempts=job["attempts"] + 1, next_try=time.time() + 5,
+                self.store.update(key, attempts=0, waits=job["waits"] + 1, error="", next_try=time.time() + 5,
                                   progress="PDF 已上传，等待服务端接收")
             else:
                 labels = {"pending": "云端排队中", "running": "云端解析中", "converting": "云端格式转换"}
                 text = labels.get(next((s for s in states if s != "done"), ""), "云端处理中")
                 if total_pages:
                     text += f" · {done_pages}/{total_pages} 页"
-                self.store.update(key, progress=text, error="", attempts=0, next_try=time.time() + 5)
+                self.store.update(key, progress=text, error="", attempts=0, waits=0, next_try=time.time() + 5)
         elif stage == "download":
             parts = job["parts"]
             for n, part in enumerate(parts):
+                if self.pause_requested.is_set() or self.stopping.is_set():
+                    return
                 target = self.work_dir / key / f"part{n + 1}.zip"
                 if part.get("zip") and Path(part["zip"]).is_file():
                     continue
                 self.mineru.download(part["zip_url"], target, self.stopping.is_set)
                 part["zip"] = str(target)
                 self.store.update(key, parts=parts, progress=f"已下载结果 {n + 1}/{len(parts)}")
-            self._advance_to(job, "build", parts=parts, progress="结果已下载")
+            self.store.update(key, stage="build", resume_stage="build", next_try=0, parts=parts, progress="结果已下载")
         elif stage == "build":
             pieces, embedded, missing = [], 0, 0
             for part in job["parts"]:
                 archive = Path(part.get("zip") or "")
                 if not archive.is_file():
-                    self._advance_to(job, "download", parts=[{**p, "zip": ""} for p in job["parts"]])
+                    self._advance_to(job, "download")
                     return
-                piece, e, m = markdown_from_zip(archive)
+                try:
+                    piece, e, m = markdown_from_zip(archive)
+                except ServiceError as error:
+                    if error.resume_stage == "download":
+                        part["zip"] = ""
+                        self.store.update(key, parts=job["parts"])
+                    raise
                 pieces.append((part.get("page_ranges") or "全部", piece))
                 embedded, missing = embedded + e, missing + m
             text = join_parts(pieces)
             name = job["md_name"] or markdown_filename(fallback_base(job["creator"], job["title"], job["pdf_name"]))
             output_root = Path(self.settings["output_root"])
             if self.settings["storage_mode"] == "link":
-                previous = Path(job["markdown"]) if job["markdown"] else None
-                target = previous if previous and previous.parent == output_root else unique_path(output_root, name, key)
+                target = publish_file(output_root, name, key, text=text)
             else:
                 target = self.work_dir / key / name
-            write_text(target, text)
+                write_text(target, text)
             note = f"内嵌 {embedded} 张图片" + (f"，{missing} 张图片缺失" if missing else "")
             if missing:
                 self.log(f"{job['title']}：结果中有 {missing} 张图片未找到，保留原链接。")
-            self._advance_to(job, "attach", markdown=str(target), progress="Markdown 已生成（" + note + "）")
+            self._advance_to(job, "attach", markdown=str(target), attach_mode=self.settings["storage_mode"],
+                             progress="Markdown 已生成（" + note + "）")
         elif stage == "attach":
             markdown = Path(job["markdown"])
             if not markdown.is_file():
                 self._advance_to(job, "build", markdown="")
                 return
-            output_root = Path(self.settings["output_root"]).resolve()
-            mode = "link" if markdown.parent.resolve() == output_root else "import"
-            result = self.zotero.bridge("attach", parent_key=key, file=str(markdown), mode=mode, title=markdown.stem)
-            final = Path(result.get("path") or markdown)
-            if result.get("skipped"):
-                if mode == "link":
-                    markdown.unlink(missing_ok=True)
-                progress = "条目中已有 Markdown，未重复添加"
-            else:
-                progress = "已添加到 Zotero：" + final.name
-                if mode == "import" and self.settings["export_copy"]:
-                    output_root.mkdir(parents=True, exist_ok=True)
-                    copy_path = unique_path(output_root, markdown.name, key)
-                    shutil.copy2(markdown, copy_path)
-                    progress += "（副本已保存到输出目录）"
-            shutil.rmtree(self.work_dir / key, ignore_errors=True)
-            self._advance_to(job, "done", result_key=result.get("key", ""), markdown=str(final), progress=progress)
+            self._pdf_path(job)
+            mode = job["attach_mode"] or ("import" if markdown.is_relative_to(self.work_dir) else "link")
+            result = self.zotero.bridge("attach", parent_key=key, source_key=job["pdf_key"], file=str(markdown),
+                                        mode=mode, title=markdown.stem)
+            if not result.get("path"):
+                raise ServiceError("附件位置尚未确认，保留本地结果，请核对后再试。")
+            final = Path(result["path"])
+            same = final.resolve() == markdown.resolve()
+            if not final.is_file():
+                raise ServiceError("无法确认附件文件，保留本地结果，请核对后再试。")
+            # An imported file has a new path even if our first request committed and only its response was lost.
+            confirmed_import = (mode == "import" and result.get("skipped") and not same
+                                and fingerprint(final) == fingerprint(markdown))
+            if result.get("skipped") and not (same or confirmed_import):
+                progress = "条目中已有 Markdown，保留新结果供核对"
+                self._advance_to(job, "done", result_key=result["key"], markdown=str(final), progress=progress)
+                self.store.set_selected(key, False)
+                self.manual.discard(key)
+                self.log(f"{job['title']}：{progress}，{markdown}")
+                return
+            self._advance_to(job, "export", result_key=result["key"], markdown=str(final), attach_mode=mode,
+                             progress="已添加到 Zotero：" + final.name)
+            job = self.store.job(key)
+            stage = "export"
+        if stage == "export":
+            final = Path(job["markdown"])
+            mode = job["attach_mode"]
+            progress = "已添加到 Zotero：" + final.name
+            exported = ""
+            if mode == "import" and self.settings["export_copy"]:
+                exported = str(publish_file(Path(self.settings["output_root"]), final.name, key, source=final))
+                progress += "（副本已保存到输出目录）"
+            self._advance_to(job, "done", exported=exported, progress=progress)
+            if mode == "import":
+                shutil.rmtree(self.work_dir / key, ignore_errors=True)
             # Untick finished papers so deleting the Markdown later never triggers a silent re-conversion.
             self.store.set_selected(key, False)
             for paper in self.papers:
                 if paper["key"] == key:
                     # Reflect the new attachment in the list until the next Zotero scan.
-                    paper["markdowns"].append({"key": result.get("key", ""), "filename": final.name, "title": final.stem,
+                    if any(m["key"] == job["result_key"] for m in paper["markdowns"]):
+                        break
+                    paper["markdowns"].append({"key": job["result_key"], "filename": final.name, "title": final.stem,
                                                "path": str(final), "href": final.as_uri(), "link_mode": mode})
             self.manual.discard(key)
             self.log("转换完成：" + job["title"] + " → " + final.name)
-            if self.settings.get("summary_auto") and not result.get("skipped"):
-                # The summarizer thread picks this up and deep-reads the new Markdown.
-                if self.store.enqueue_summary(key, job["title"], again=True):
+            if self.settings.get("summary_auto"):
+                from .summarizer import request_meta
+                if self.store.enqueue_summary(key, job["title"], again=True, meta=request_meta(self.settings, auto=True)):
                     self.emit("summaries", None)

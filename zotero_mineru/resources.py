@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 import stat
 import tempfile
@@ -12,31 +14,56 @@ import requests
 
 from .config import app_home
 
-REPOSITORY = "izjxnxn/ZoteroMinerU"
-WORKER_VERSION = "2.8.4"
+REPOSITORY = "izjxnxn/PaperSail"
+LEGACY_VERSION = "2.8.4"
+LEGACY_SHA256 = "a6b3d9bbe50772e4b18530c6b9e190a5761df875748a45f251dbdaef959ffa63"
+WORKER_VERSION = "2.8.8"
+BABEL_VERSION = "0.8.2"
 WORKER_ARCHIVE = f"BabelDocWorker-{WORKER_VERSION}-Windows-x64.zip"
-WORKER_SHA256 = "a6b3d9bbe50772e4b18530c6b9e190a5761df875748a45f251dbdaef959ffa63"
+WORKER_SHA256 = "cc95500fd9a013a6e62d89aedea761119eb54bc6b8aa2657719f2674625d7225"
 RELEASE_URL = f"https://github.com/{REPOSITORY}/releases/tag/v{WORKER_VERSION}"
 WORKER_URL = f"https://github.com/{REPOSITORY}/releases/download/v{WORKER_VERSION}/{WORKER_ARCHIVE}"
 MAX_DOWNLOAD = 512 * 1024 * 1024
 MAX_UNPACKED = 2 * 1024 * 1024 * 1024
 
 
+@contextmanager
+def verified_zip(archive, expected):
+    with archive.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+            raise ValueError("翻译资源包 SHA-256 校验失败。")
+        f.seek(0)
+        with zipfile.ZipFile(f) as zf:
+            yield zf
+
+
+def worker_path(home, version):
+    from .updates import version as parse
+    parse(version)
+    return Path(home) / "engines" / version / "BabelDocWorker" / "BabelDocWorker.exe"
+
+
 def installed_worker(home: Path | None = None) -> Path:
-    return Path(home or app_home()) / "engines" / WORKER_VERSION / "BabelDocWorker" / "BabelDocWorker.exe"
+    from .engine_updates import current, state_path
+    home = home or app_home()
+    selected = current(home)
+    if not selected and state_path(home).exists():
+        return home / "engines" / ".inactive"
+    return worker_path(home, selected or WORKER_VERSION)
 
 
-def unpack_worker(archive: Path, home: Path, expected_hash: str, cancelled: threading.Event, progress=None) -> Path:
+def unpack_worker(archive: Path, home: Path, expected_hash: str, cancelled: threading.Event, progress=None,
+                  *, version=WORKER_VERSION, inspect=None) -> Path:
     """Validate before extraction, then publish a complete directory in one rename."""
-    with archive.open("rb") as stream:
-        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_hash:
-            raise ValueError("翻译资源包 SHA-256 校验失败，请重新下载。")
-    target = installed_worker(home).parent.parent
+    target = worker_path(home, version).parent.parent
+    # ZipFile also creates long nested dependency paths during staging.
+    if os.name == "nt" and target.resolve().drive.endswith(":"):
+        target = Path("\\\\?\\" + str(target.resolve()))
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".unpack-", dir=target.parent) as folder:
         staging = Path(folder) / "new"
         staging.mkdir()
-        with zipfile.ZipFile(archive) as zf:
+        with verified_zip(archive, expected_hash) as zf:
             entries = zf.infolist()
             total = sum(info.file_size for info in entries)
             if len(entries) > 20000 or total > MAX_UNPACKED:
@@ -47,7 +74,9 @@ def unpack_worker(archive: Path, home: Path, expected_hash: str, cancelled: thre
                 path = PurePosixPath(info.filename)
                 name = info.filename.rstrip("/").casefold()
                 if (not path.parts or path.parts[0] != "BabelDocWorker" or path.is_absolute()
-                        or ".." in path.parts or "\\" in info.orig_filename or ":" in info.orig_filename
+                        or any(p.endswith((" ", ".")) for p in path.parts)
+                        or path.as_posix() != info.orig_filename.rstrip("/")
+                        or "\\" in info.orig_filename or ":" in info.orig_filename
                         or name in names or stat.S_ISLNK(info.external_attr >> 16)):
                     raise ValueError("翻译资源包包含不安全的文件路径。")
                 names.add(name)
@@ -66,6 +95,10 @@ def unpack_worker(archive: Path, home: Path, expected_hash: str, cancelled: thre
             raise InterruptedError("已取消下载。")
         if progress:
             progress({"phase": "install", "text": "正在完成翻译引擎配置…", "percent": 99})
+        if inspect:
+            inspect(Path(str(staging).removeprefix("\\\\?\\")) / "BabelDocWorker" / "BabelDocWorker.exe")
+        if cancelled.is_set():
+            raise InterruptedError("已取消安装。")
         previous = Path(folder) / "previous"
         if target.exists():
             target.rename(previous)
@@ -75,7 +108,7 @@ def unpack_worker(archive: Path, home: Path, expected_hash: str, cancelled: thre
             if previous.exists():
                 previous.rename(target)
             raise
-    return installed_worker(home)
+    return worker_path(home, version)
 
 
 def download_worker(home: Path, progress, cancelled: threading.Event) -> Path:
