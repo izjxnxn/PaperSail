@@ -32,6 +32,7 @@ from .design import NAME, STYLE, PaperDelegate, PaperTable, SettingsPage, app_ic
 from .llm import PROVIDERS
 from .markdown import page_count
 from .researcher import INDEX_MD, RESEARCH_DIR, Researcher, research_model
+from .review import OUTPUT, ReviewDialog, missing_items
 from . import resources, engine_updates
 from .store import ACTIVE, Store
 from .summarizer import Summarizer
@@ -84,8 +85,10 @@ HELP = """
 <h3>转换开关与新论文提醒</h3>
 <ul>
 <li>开关只负责转换<b>当前勾选</b>的论文；这一批全部转换完成（或失败）后，<b>开关自动关闭</b>。新加入的论文不会被自动转换。</li>
-<li>以后回到某个分类（在左侧勾选分类、打开软件或点“立即扫描”）时，如果发现还没有 Markdown 的论文 PDF，会弹窗提醒：
-选 <b>确认开启转换（推荐）</b> 会自动勾选这些论文并打开开关；选 <b>暂不转换</b> 则什么都不做，下次回到该分类时再提醒。</li>
+<li>勾选左侧一个或多个分类，按需勾选“包含子分类”。点<b>立即扫描</b>，核对缺少全文 Markdown 的完整清单，确认后转换。
+右侧的搜索、筛选和加载进度不影响分组扫描。只想转换几篇时，手动勾选右侧论文并点“开始转换”。</li>
+<li>没有勾选右侧论文时，点<b>双语 PDF</b>或<b>AI 总结</b>也会检查左侧勾选范围。
+缺少 Markdown 的论文可在总结弹窗中另行允许先上传至 MinerU 转换。</li>
 <li>开关打开期间再勾选的论文会加入本批转换；取消勾选的会暂停。</li>
 <li>网络中断、Zotero 暂时关闭都会自动重试；超过重试次数的显示“失败，待重试”，修复后点击“重试失败”从原阶段继续，不会重复上传已完成的步骤。</li>
 <li>关闭主窗口会缩到系统托盘，转换继续；右键托盘图标选择“退出”才会完全退出。重新打开软件时开关默认关闭（设置中可改为“有未完成的转换时自动继续”）。</li>
@@ -154,9 +157,9 @@ class Window(QMainWindow):
         self._checked_folders = None
         self._watching = False
         self._resume_sent = False
-        # Offer to convert unconverted papers after the next scan the user caused (start-up, choosing a collection,
-        # “立即扫描”); routine re-scans never pop up a dialog.
+        # Automatic startup reminder and explicit scans have separate lifetimes.
         self._prompt_pending = True
+        self._review = None
         self._expanded: set[str] = set()
         self._rows: list[dict] = []
         self._row_flags = None
@@ -316,7 +319,7 @@ class Window(QMainWindow):
         head.addWidget(label("文献分类", "sideTitle"))
         head.addStretch()
         self.scan_button = button("立即扫描", "refresh", lambda: self.scan(prompt=True), "scan")
-        self.scan_button.setToolTip("刷新当前浏览的分类和已勾选的分类")
+        self.scan_button.setToolTip("检查左侧全部勾选分类缺少的 Markdown，确认后转换。右侧筛选不影响扫描。")
         head.addWidget(self.scan_button)
         ll.addLayout(head)
         self.filter = search_box("搜索分类", self.filter_tree)
@@ -346,9 +349,9 @@ class Window(QMainWindow):
         toolbar.addWidget(self.total_label)
         toolbar.addStretch()
         self.summary_btn = button("AI 总结", "summary", self.generate_summaries,
-                                  hint="生成 AI 总结 · 阅读勾选论文的 Markdown 全文")
+                                  hint="总结右侧勾选论文。未勾选论文时，检查左侧全部勾选分类缺少的总结。")
         self.translate_btn = button("双语 PDF", "translate", self.generate_translations,
-                                    hint="生成双语 PDF · 保留原文排版")
+                                    hint="保留排版翻译右侧勾选论文。未勾选论文时，检查左侧全部勾选分类。")
         self.switch = button("开始转换", "play", self.toggle_switch, "primary",
                              "开始或暂停勾选论文的 PDF 转 Markdown 任务")
         self.more = button("", "more", role="iconOnly", hint="更多操作，包含重试和停止任务")
@@ -646,7 +649,7 @@ class Window(QMainWindow):
             flags.addWidget(widget)
         flags.addStretch()
         form.addRow("解析选项", flags)
-        disclosure = QLabel("打开“开始转换”开关后，勾选论文的 PDF 才会上传至 MinerU 云端。单个 PDF 上限 200 MB；超过 200 页自动分段解析。")
+        disclosure = QLabel("确认转换后会将原文 PDF 上传至 MinerU 云端。单个 PDF 上限 200 MB，超过 200 页自动分段解析。")
         disclosure.setWordWrap(True)
         disclosure.setObjectName("muted")
         form.addRow(disclosure)
@@ -1019,6 +1022,9 @@ class Window(QMainWindow):
         self._engine_installer.start()
 
     def generate_translations(self):
+        if not self.checked_rows() and self.selected_collections():
+            self._request_review("translation")
+            return
         if self._engine_installer and self._engine_installer.is_alive():
             self.statusBar().showMessage("正在切换翻译引擎，请稍候。", 10000)
             return
@@ -1082,6 +1088,9 @@ class Window(QMainWindow):
             self.summarizer.command("probe")
 
     def generate_summaries(self):
+        if not self.checked_rows() and self.selected_collections():
+            self._request_review("summary")
+            return
         busy = ("排队中", "等待中", "等待重试", "待更新插件", "添加到 Zotero")
         rows = [r for r in self.checked_rows()
                 if r["markdowns"] and not r.get("standalone") and not r.get("summaries") and r.get("summary_status") not in busy
@@ -1323,7 +1332,10 @@ class Window(QMainWindow):
     def selection_changed(self, *_):
         self._checked_folders = None
         if not self._tree_populating and hasattr(self, "engine"):
-            self._prompt_pending = self._browse_key is None
+            self._prompt_pending = False
+            self._review = None
+            # The current preview may stay unchanged when another folder is checked.
+            self._selection_count()
             self.selection_timer.start()
             self._show_collection()
 
@@ -1485,12 +1497,98 @@ class Window(QMainWindow):
 
     def scan(self, *_, prompt=False):
         self.selection_timer.stop()
-        if prompt and self._browse_key is None:
-            self._prompt_pending = True
+        if prompt and self.selected_collections():
+            self._request_review("markdown")
+            if self._preview_token:
+                self._show_collection(refresh=True)
+            return
         if self.save_settings():
             self.engine.command("scan")
             if prompt and self._preview_token:
                 self._show_collection(refresh=True)
+
+    def _request_review(self, kind):
+        self.selection_timer.stop()
+        self._prompt_pending = False
+        if self._review is not None or not self.save_settings():
+            return
+        self._review = (kind, frozenset(self.selected_collections()), self.include_sub.isChecked(), self.port.value())
+        self._selection_count()
+        self.engine.command("review", self._review)
+
+    def _review_ready(self, request, rows, error=""):
+        # Only the response to this click can authorize a prompt. A background
+        # publish, an old scan, or a right-hand preview cannot satisfy it.
+        if self._review is not request:
+            return
+        self._review = None
+        self._selection_count()
+        if self._force_quit:
+            return
+        if error:
+            QMessageBox.warning(self, "扫描未完成", error + "\n未启动新任务。")
+            return
+        kind, selected, include, port = request
+        if (selected, include, port) != (set(self.selected_collections()), self.include_sub.isChecked(), self.port.value()):
+            self.statusBar().showMessage("扫描范围已更改，请重新扫描。", 15000)
+            return
+        scope = "我的文库" if "__all__" in selected else "、".join(
+            self._folder_nodes[k].data(0, Qt.ItemDataRole.AccessibleTextRole) for k in self.selected_collections())
+        if "__all__" not in selected:
+            scope += "（包含子分类）" if include else "（仅所选分类）"
+        papers = [r for r in rows if kind == "markdown" or not r.get("standalone")]
+        missing = missing_items(kind, papers, watching=self._watching, has_token=bool(self.config.token))
+        self._confirm_review(kind, scope, len(papers), missing)
+
+    def _confirm_review(self, kind, scope, total, missing):
+        if self.smoke:
+            return
+        if not missing:
+            text = f"已检查 {total} 项，均有{OUTPUT[kind]}。" if total else "所选范围内没有适用的条目。"
+            QMessageBox.information(self, "扫描完成", text)
+            return
+        settings = self.config.data
+        problem = ""
+        if kind == "markdown":
+            detail = "是否立即将原文 PDF 上传至 MinerU 并转换为 Markdown？将使用 MinerU 额度。"
+            if settings["summary_auto"]:
+                detail += " 已开启自动总结，转换后将向配置的模型发送正文，可能产生费用。"
+        else:
+            if kind == "translation":
+                provider, model, _ = translation_model(settings)
+                detail = ("是否立即保留排版翻译并添加双语 PDF（左边译文、右边原文）？"
+                          f"段落文字将发送给模型，每页约 {TOKENS_PER_PAGE} tokens。")
+                if self._engine_installer and self._engine_installer.is_alive():
+                    problem = "正在切换翻译引擎，请稍后再试。"
+                elif not engine_command():
+                    problem = "请先在设置中安装 BabelDocWorker 翻译引擎。"
+                elif self.engine.bridge_info.get("protocol", 0) < BRIDGE_TRANSLATION_PROTOCOL:
+                    problem = "请先在设置中更新 Zotero 桥接插件。"
+            else:
+                provider = settings["llm_provider"]
+                model = settings["llm_models"][provider]
+                depth = "精读两遍" if settings["summary_depth"] == "deep" else "通读"
+                detail = f"是否立即将全文发送给模型{depth}，并把总结以 SUM_*.md 附件添加到对应论文？"
+            detail += f" 使用 {PROVIDERS[provider][0]} · {model}，费用按服务商计费。"
+            if provider != "ollama" and not self.config.llm_keys.get(provider):
+                problem = f"请先在设置中填写 {PROVIDERS[provider][0]} 的 API Key。"
+        if not self.engine.bridge_info:
+            problem = "请先在设置中连接 Zotero 桥接插件。"
+        dialog = ReviewDialog(self, kind, scope, total, missing, detail, problem)
+        try:
+            if not dialog.exec() or problem or self._force_quit:
+                return
+            if kind == "markdown":
+                if dialog.direct:
+                    self.engine.command("start_review", ([r["key"] for r in dialog.direct], False))
+            else:
+                if dialog.direct:
+                    worker = self.summarizer if kind == "summary" else self.translator
+                    worker.command("enqueue", [(r["key"], r["title"]) for r in dialog.direct])
+                if dialog.first:
+                    self.engine.command("start_review", ([r["key"] for r in dialog.first], True))
+        finally:
+            dialog.deleteLater()
 
     def _toggle_column(self, column, visible):
         self.table.setColumnHidden(column, not visible)
@@ -2170,19 +2268,21 @@ class Window(QMainWindow):
         self._selection_count()
 
     def _selection_count(self):
-        self.summary_btn.setEnabled(not self._preview_token)
-        self.translate_btn.setEnabled(not self._preview_token)
+        self.scan_button.setEnabled(self._review is None)
+        ready = self._review is None and (not self._preview_token or bool(self.selected_collections()))
+        self.summary_btn.setEnabled(ready)
+        self.translate_btn.setEnabled(ready)
         self.switch.setEnabled(self._watching or not self._preview_token)
         self.delete_action.setEnabled(not self._preview_token)
         if self._preview_token:
             self.selected_label.setText("仅浏览")
-            self.selected_label.setToolTip("勾选左侧分类后可选择论文进行处理。")
+            self.selected_label.setToolTip("当前分类仅供浏览。分组扫描仍使用左侧勾选的分类。")
             return
         count = len(self.checked_rows())
         hidden = 0 if self._rows is self.paper_model.rows else sum(
             1 for row in self._rows if row["selected"] and self._checkable(row)) - count
         self.selected_label.setText(f"已勾选 {count} 篇" + (f" · 已隐藏 {hidden}" if hidden else ""))
-        self.selected_label.setToolTip("新任务只处理当前可见的勾选项。筛选不影响已经启动的任务。")
+        self.selected_label.setToolTip("双语 PDF 和 AI 总结优先处理可见勾选项，未勾选论文时扫描左侧勾选分类。")
 
     # ------------------------------------------------------------------ engine events
     def handle_event(self, kind, data):
@@ -2202,6 +2302,11 @@ class Window(QMainWindow):
             self._batch_rows = data["rows"]
             self._batch_scope = data["scope"]
             self._show_collection(scanned=data.get("scanned"))
+            if data.get("review"):
+                self._review_ready(data["review"], data["rows"])
+        elif kind == "review_error":
+            request, error = data
+            self._review_ready(request, [], error)
         elif kind == "preview_titles":
             token, papers, *complete = data
             if token is not self._preview_token:

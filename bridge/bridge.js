@@ -2,7 +2,7 @@
    creation, and moving a paper's own attachments/notes to the Zotero trash. */
 var MineruBridge = {
     PROTOCOL: 5,
-    VERSION: "2.3.5",
+    VERSION: "2.3.6",
     // Same pieces Zotero uses for PDF names ("作者 - 年份 - 标题"), joined as 作者_标题.
     NAME_TEMPLATE: '{{ firstCreator suffix="_" }}{{ title truncate="100" }}',
     revision: 0,
@@ -158,6 +158,7 @@ var MineruBridge = {
     },
 
     isMarkdownFile(item) {
+        if (item.attachmentLinkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) return false;
         const type = item.attachmentContentType || "";
         const name = item.attachmentFilename || "";
         return /markdown/i.test(type) || /\.(md|markdown)$/i.test(name);
@@ -174,7 +175,8 @@ var MineruBridge = {
 
     // Translated PDFs made by the converter: 双语_作者_论文名称.pdf (side by side) and 译文_作者_论文名称.pdf.
     isTranslation(item, prefix) {
-        return item.attachmentContentType === "application/pdf" && (item.attachmentFilename || "").startsWith(prefix);
+        return item.attachmentLinkMode !== Zotero.Attachments.LINK_MODE_LINKED_URL &&
+            item.attachmentContentType === "application/pdf" && (item.attachmentFilename || "").startsWith(prefix);
     },
 
     async attach(data, pairing) {

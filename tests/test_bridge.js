@@ -57,6 +57,7 @@ const context = {
             async trashTx(ids) { for (const id of ids) items.get(id).deleted = true; trashedIds.push(...ids); },
         },
         Attachments: {
+            LINK_MODE_LINKED_URL: 3,
             getFileBaseNameFromItem(item, options) {
                 assert.equal(options.formatString, '{{ firstCreator suffix="_" }}{{ title truncate="100" }}');
                 return "Liu 等_Title " + item.key;
@@ -82,6 +83,10 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
     const manifest = JSON.parse(fs.readFileSync(require("node:path").join(__dirname, "../bridge/manifest.json"), "utf8"));
     assert.equal(body(result).version, manifest.version);
     assert.equal(manifest.applications.zotero.id, "mineru-bridge@local.zotero");
+    assert.equal(manifest.applications.zotero.strict_max_version, "11.*");
+    assert.equal(bridge.isMarkdownFile({attachmentLinkMode: 3, attachmentContentType: "text/markdown"}), false);
+    assert.equal(bridge.isTranslation({attachmentLinkMode: 3, attachmentContentType: "application/pdf",
+        attachmentFilename: "双语_test.pdf"}, "双语_"), false);
     assert.equal(manifest.applications.zotero.update_url,
         "https://github.com/izjxnxn/PaperSail/releases/latest/download/updates.json");
     observer.notify();

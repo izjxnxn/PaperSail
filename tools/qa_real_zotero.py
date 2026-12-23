@@ -66,13 +66,33 @@ async function createFixture() {
     collection.name = "MinerU 独立验收分类";
     await collection.saveTx();
     if (Services.env.get("PAPERSAIL_CATALOG_BENCH") === "1") {
+        const extra = new Zotero.Collection();
+        extra.name = "第二分类";
+        await extra.saveTx();
+        const child = new Zotero.Collection();
+        child.name = "子分类";
+        child.parentID = collection.id;
+        await child.saveTx();
+        const grandchild = new Zotero.Collection();
+        grandchild.name = "孙分类";
+        grandchild.parentID = child.id;
+        await grandchild.saveTx();
+        const keys = [];
         await Zotero.DB.executeTransaction(async () => {
             for (let n = 0; n < 642; n++) {
                 const p = new Zotero.Item("journalArticle");
                 p.setField("title", "Isolated paper " + n);
-                if (n < 65) p.setCollections([collection.id]);
+                if (n < 65) p.setCollections(n < 12 ? [collection.id, extra.id] : [collection.id]);
+                else if (n < 100) p.setCollections([extra.id]);
+                else if (n < 150) p.setCollections([child.id]);
+                else if (n < 400) p.setCollections([grandchild.id]);
                 await p.save();
-                for (const name of ["fixture.pdf", "existing.md"]) {
+                keys.push(p.key);
+                const names = ["fixture.pdf"];
+                if (n % 2 === 0) names.push("existing.md");
+                if (n % 3 === 0) names.push("SUM_existing.md");
+                if (n % 5 === 0) names.push("双语_fixture.pdf");
+                for (const name of names) {
                     const child = new Zotero.Item("attachment");
                     child.parentID = p.id;
                     child.attachmentLinkMode = Zotero.Attachments.LINK_MODE_LINKED_FILE;
@@ -83,7 +103,8 @@ async function createFixture() {
                 }
             }
         });
-        await IOUtils.writeJSON(PathUtils.join(root, "fixture-ready.json"), {collection: collection.key});
+        await IOUtils.writeJSON(PathUtils.join(root, "fixture-ready.json"),
+            {collection: collection.key, extra: extra.key, keys});
         return;
     }
     const authors = [{ firstName: "Wei", lastName: "Liu", creatorType: "author" },
@@ -187,6 +208,9 @@ def main():
     painter.end()
     del pdf, app
     (qa / "existing.md").write_text("# 用户自己的笔记\n", encoding="utf-8")
+    if "--catalog-benchmark" in sys.argv:
+        shutil.copy2(qa / "existing.md", qa / "SUM_existing.md")
+        shutil.copy2(qa / "fixture.pdf", qa / "双语_fixture.pdf")
     legacy = qa / "legacy" / "e409" / "PDFKEY01" / ("f" * 64)
     (legacy / "images").mkdir(parents=True)
     (legacy / "images" / "a.png").write_bytes(PNG)
@@ -208,7 +232,7 @@ def main():
     shutil.copy2(ROOT / "resources/mineru-zotero-bridge.xpi", profile / "extensions/mineru-bridge@local.zotero.xpi")
     with zipfile.ZipFile(profile / "extensions/mineru-qa@local.zotero.xpi", "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps({"manifest_version": 2, "name": "MinerU Isolated QA", "version": "2.0",
-            "applications": {"zotero": {"id": "mineru-qa@local.zotero", "update_url": "https://updates.invalid/mineru-qa.json", "strict_min_version": "9.0", "strict_max_version": "10.0.*"}}}))
+            "applications": {"zotero": {"id": "mineru-qa@local.zotero", "update_url": "https://updates.invalid/mineru-qa.json", "strict_min_version": "9.0", "strict_max_version": "11.*"}}}))
         zf.writestr("bootstrap.js", HARNESS)
     executable = Path(os.environ["MINERU_ZOTERO_QA_EXE"]) if os.environ.get("MINERU_ZOTERO_QA_EXE") else next((p for p in [Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Zotero/zotero.exe",
                                    Path(os.environ.get("LOCALAPPDATA", "")) / "Zotero/zotero.exe"] if p.is_file()), None)
@@ -229,10 +253,13 @@ def main():
         print("Waiting for isolated Zotero profile to initialize...", flush=True)
         wait_until(ready_path.is_file, 90)
         ready = json.loads(ready_path.read_text(encoding="utf-8"))
-        print("Real Zotero fixture ready:", ready, flush=True)
+        print("Real Zotero fixture ready:", {k: v for k, v in ready.items() if k != "keys"}, flush=True)
         bridge = client.bridge("status")
         assert bridge["protocol"] == 5, bridge
+        assert Path(bridge["data_directory"]).resolve() == data.resolve()
+        print("Zotero", bridge["zotero_version"], "bridge", bridge["version"], flush=True)
         if "--catalog-benchmark" in sys.argv:
+            from zotero_mineru.review import missing_items
             collections = client.collections()
             for key in (ready["collection"], "__all__"):
                 def signature(ps):
@@ -247,6 +274,23 @@ def main():
                 assert signature(old) == signature(new)
                 print("Checked",len(old),"papers",sum(len(p["children"]) for p in new),
                       "children. Standard vs catalog ms",round((start-before)*1000,2),round((stop-start)*1000,2),flush=True)
+            store = Store(home / "jobs-v2.sqlite3")
+            events = []
+            engine = Engine(store, {**config.data, "collections": [ready["collection"], ready["extra"]]},
+                            config.token, config.pairing["token"], config.work_dir, lambda k, v: events.append((k, v)))
+            for include, count in ((False, 100), (True, 400)):
+                engine.settings["include_subcollections"] = include
+                engine.handle("review", "fixture")
+                result = next(data for kind, data in reversed(events) if kind in ("review_error", "rows"))
+                assert isinstance(result, dict) and result["review"] == "fixture", result
+                rows = result["rows"]
+                assert len(rows) == count and {p["key"] for p in rows} == set(ready["keys"][:count])
+                for action, divisor in (("markdown", 2), ("summary", 3), ("translation", 5)):
+                    report = missing_items(action, rows, watching=False, has_token=True)
+                    expected = {key for i, key in enumerate(ready["keys"][:count]) if i % divisor}
+                    assert {entry.paper["key"] for entry in report} == expected
+                    print("Include descendants", include, action, len(report), "of", count, flush=True)
+                assert not store.jobs() and not store.summaries() and not store.translations()
             return
         names = client.bridge("names", keys=[ready["first"]])["names"]
         print("Zotero names:", names, flush=True)
@@ -459,7 +503,7 @@ def main():
             print("Diagnostic unavailable:", str(error), flush=True)
         raise
     finally:
-        if engine:
+        if engine and engine.is_alive():
             engine.close()
             engine.join(timeout=10)
         if server:

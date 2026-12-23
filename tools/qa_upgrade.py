@@ -22,6 +22,7 @@ from zotero_mineru.upgrade import DB, MARKER
 from tools.package_release import digest
 
 HISTORY = {
+    "2.8.13": "2ac2f91a69d8c9794466505818d25062ff0ef4ca29a54f8057136e6160de4f8e",
     "2.8.9": "b19d5ff227d162fd4ff0d024181af9f1d2db6b266098cefbb241a6c6726cbc3a",
     "2.8.12": "90921b58ab8f8b2ba1c17d5566bec36aeea249260729ddf83e79c647a1a19af1",
     "2.8.11": "fc9dc4e6869f7fb1e28892e9ab09ef9db1eabbccbb950ec6d870dac6eabb62b1",
@@ -31,6 +32,8 @@ HISTORY = {
     "2.8.6": "59ef01c33e84a801ee6fbabee63a6328c67113bb0ca156e24c861954881539e0",
 }
 INSTALLERS = {
+    "2.8.13": ("8f6ae2f03e254c550e512a52bdb66b7cd761f6174f83a2d3a892c54ef1265e5c",
+               "60c05c109d4bd3c6be60d70a054cada880763ecf296b6b89f5d0415360e05db0"),
     "2.8.9": ("8a716faf3467ec0c3a4b39c6bbf47fc31c09088677c406e9d2de39e941f58abc",
               "48e59cc05b5dd5b8f1b7f5046112588d4a23d0bbc746b9b05ef4a2f3390e1be1"),
     "2.8.12": ("3b5d38d7cc54de64a24d6db3d7c5458e6ae8e97c64eaa3e209f45b3ecf2dceee",

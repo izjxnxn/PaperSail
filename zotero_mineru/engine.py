@@ -82,6 +82,7 @@ class Engine(threading.Thread):
         self.allowed: set[str] = set()
         self.manual: set[str] = set()
         self.requested = None
+        self.summary_after = {}
         self.observed: dict[str, tuple] = {}
         # Papers queued since the switch was turned on; the switch turns itself off once they have all finished.
         self.batch: set[str] = set()
@@ -157,16 +158,31 @@ class Engine(threading.Thread):
             self.next_scan = 0
         elif action == "scan":
             self.scan(enqueue=self.watching)
+        elif action == "review":
+            try:
+                self.scan(enqueue=self.watching, review=data)
+            except Exception as error:
+                self.emit("review_error", (data, safe_message(str(error), self.token)))
         elif action == "bridge-check":
             self._connect_bridge(required=False)
         elif action == "probe":
             self.emit("probe", self.mineru.probe())
-        elif action == "start":
+        elif action in ("start", "start_review"):
+            if action == "start_review" and self.watching:
+                raise ServiceError("已有转换批次正在运行，请在完成后重新扫描。")
             if not self.token:
                 raise ServiceError("请先在“设置”页填写并保存 MinerU API Token。")
             if not self.settings["collections"]:
                 raise ServiceError("请先在左侧勾选分类，并在右侧勾选要转换的论文。")
             self._connect_bridge(required=True)
+            self.summary_after.clear()
+            if action == "start_review":
+                data, summarize = data
+                if summarize:
+                    from .summarizer import request_meta
+                    approval = request_meta(self.settings)
+                    self.summary_after = dict.fromkeys(data, approval)
+                self.store.set_choices(data, True)
             self.requested = set(data) if data is not None else None
             self.watching = True
             self.batch = set()
@@ -174,6 +190,7 @@ class Engine(threading.Thread):
             self.log("转换开关已打开：开始转换勾选的论文，全部完成后开关自动关闭。")
             self.scan(enqueue=True)
         elif action == "pause":
+            self.summary_after.clear()
             self.watching = False
             self.manual.clear()
             self.pause_requested.clear()
@@ -264,7 +281,7 @@ class Engine(threading.Thread):
             self.log("读取 Zotero 命名规则失败，改用作者与标题生成文件名：" + str(error))
         return names
 
-    def scan(self, *, enqueue: bool = False):
+    def scan(self, *, enqueue: bool = False, review=None):
         self.emit("busy", "正在读取 Zotero 文献…")
         self.next_scan = time.monotonic() + max(15, self.settings["interval"])
         try:
@@ -272,9 +289,15 @@ class Engine(threading.Thread):
             self.collections = self.zotero.collections()
             self.emit("collections", self.collections)
             selected, include_sub = self.settings["collections"], self.settings["include_subcollections"]
+            if review and set(selected) - {"__all__"} - {c["key"] for c in self.collections}:
+                raise ServiceError("有勾选的分类已不存在，请核对分类后重新扫描。")
             fetched = time.time()
             # Use the standard full API for task reconciliation. The compact catalog is display-only.
             papers = self.zotero.papers(selected, include_sub, self.collections)
+            if review and bridge and self.bridge_info.get("boot"):
+                current = self.zotero.bridge("status")
+                if any(current.get(k) != self.bridge_info.get(k) for k in ("boot", "revision")):
+                    raise ServiceError("扫描期间 Zotero 文库发生了变化，请重新扫描以获取完整清单。")
             names = self._names([p["key"] for p in papers]) if bridge and papers else {}
             keys = [p["key"] for p in papers]
             jobs = self.store.statuses("jobs", keys)
@@ -346,7 +369,7 @@ class Engine(threading.Thread):
                 self.batch |= allowed
             self.papers, self.scanned_at = papers, fetched
             self.paper_scope = frozenset(ZoteroClient.scope_keys(selected, include_sub, self.collections))
-            self.publish(scanned=True)
+            self.publish(scanned=True, review=review)
         finally:
             self.emit("busy", "")
 
@@ -371,6 +394,7 @@ class Engine(threading.Thread):
         message = ("本批转换已结束：" + "，".join(parts) if self.batch or unavailable else "没有需要转换的勾选论文") \
             + "。转换开关已自动关闭。"
         self.watching = False
+        self.summary_after.clear()
         self.batch = set()
         self.emit("watching", False)
         self.log(message)
@@ -396,10 +420,10 @@ class Engine(threading.Thread):
             return False
         return True
 
-    def publish(self, scanned: bool = False):
+    def publish(self, scanned: bool = False, *, review=None):
         # The scope must describe these rows even after a new configuration has arrived.
         self.emit("rows", {"rows": self._display_rows(self.papers, self.scanned_at), "scope": self.paper_scope,
-                           "watching": self.watching, "scanned": scanned})
+                           "watching": self.watching, "scanned": scanned, "review": review})
 
     @staticmethod
     def _local_result(paper, job):
@@ -431,6 +455,7 @@ class Engine(threading.Thread):
                 self._local_result(row, jobs.get(paper["key"]))
             row["md_display"] = "、".join(m["filename"] or m["title"] for m in paper["markdowns"]) or paper["md_name"]
             summary = summaries.get(paper["key"])
+            row["summary_stage"] = (summary or {}).get("stage", "")
             row["summaries"] = paper.get("summaries") or self._attached_since_scan(
                 summary, (summary or {}).get("summary_path"), fetched)
             row["failed_tasks"] = {kind: j["resume_stage"] for kind, j in
@@ -439,13 +464,14 @@ class Engine(threading.Thread):
             row["conversion_stage"] = jobs.get(paper["key"], {}).get("stage", "")
             if row["summaries"]:
                 row.update(summary_status="已有总结", summary_detail="、".join(s["filename"] for s in row["summaries"]))
-            elif summary and summary["stage"] in ("done", "removed") and paper["markdowns"]:
+            elif summary and summary["stage"] in ("done", "removed"):
                 row.update(summary_status="未总结", summary_detail="上次生成的总结卡片已被删除，可重新生成")
             elif summary:
                 row.update(summary_status=summary_label(summary), summary_detail=summary["error"] or summary["progress"])
             else:
                 row.update(summary_status="—" if not paper["markdowns"] else "未总结", summary_detail="")
             translation = translations.get(paper["key"])
+            row["translation_stage"] = (translation or {}).get("stage", "")
             row["original_pdf"] = any(not any(TRANSLATION.search(pdf.get(field) or "") for field in ("filename", "title"))
                                       for pdf in paper["pdfs"])
             row["translations"] = paper.get("translations") or self._attached_since_scan(
@@ -786,7 +812,9 @@ class Engine(threading.Thread):
                                                "path": str(final), "href": final.as_uri(), "link_mode": mode})
             self.manual.discard(key)
             self.log("转换完成：" + job["title"] + " → " + final.name)
-            if self.settings.get("summary_auto") and key != job["pdf_key"]:
+            approval = self.summary_after.pop(key, None)
+            if (approval or self.settings.get("summary_auto")) and key != job["pdf_key"]:
                 from .summarizer import request_meta
-                if self.store.enqueue_summary(key, job["title"], again=True, meta=request_meta(self.settings, auto=True)):
+                if self.store.enqueue_summary(key, job["title"], again=True,
+                                              meta=approval or request_meta(self.settings, auto=True)):
                     self.emit("summaries", None)

@@ -39,6 +39,8 @@ def safe_message(message: str, token: str = "") -> str:
 
 
 def _is_markdown_file(data: dict) -> bool:
+    if data.get("linkMode") == "linked_url":
+        return False
     name = (data.get("filename") or data.get("path") or data.get("title") or "").lower()
     return "markdown" in (data.get("contentType") or "").lower() or name.endswith((".md", ".markdown"))
 
@@ -62,7 +64,7 @@ def is_translated_pdf(data: dict) -> bool:
 def is_bilingual_attachment(data: dict) -> bool:
     """A side-by-side bilingual PDF made by any tool: the paper then never gets another one from this program."""
     name = Path(data.get("filename") or data.get("path") or "").name
-    return data.get("contentType") == "application/pdf" and any(
+    return data.get("linkMode") != "linked_url" and data.get("contentType") == "application/pdf" and any(
         BILINGUAL.search(value or "") for value in (name, data.get("title")))
 
 

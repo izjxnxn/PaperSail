@@ -13,12 +13,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox, QScrollArea, QSpinBox
+from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox, QScrollArea, QSpinBox, QTreeWidget
 
 from test_core import PNG, Harness, item
 from zotero_mineru.clients import MinerUClient
 from zotero_mineru.config import Config
 from zotero_mineru.gui import Window
+from zotero_mineru.review import ReviewDialog
 
 APP = QApplication.instance() or QApplication([])
 
@@ -172,8 +173,8 @@ class CheckboxTests(unittest.TestCase):
             self.assertFalse(w.store.selected("PAPER0C0"))
             self.assertFalse(w.delete_action.isEnabled())
             self.assertFalse(w.switch.isEnabled())
-            self.assertFalse(w.translate_btn.isEnabled())
-            self.assertFalse(w.summary_btn.isEnabled())
+            self.assertTrue(w.translate_btn.isEnabled())  # A and B are checked even when browsing C
+            self.assertTrue(w.summary_btn.isEnabled())
             token = w._preview_token
             self.click_category(nodes["FOLDER0B"])
             self.assertEqual(len(w._rows), 3)
@@ -202,6 +203,11 @@ class CheckboxTests(unittest.TestCase):
         self.assertEqual(w.paper_model.rowCount(), 0)
         self.assertFalse(w.selected_collections())
         self.assertFalse(w.config.data["collections"])
+        self.assertFalse(w.summary_btn.isEnabled())
+        nodes["FOLDER0A"].setCheckState(0, Qt.CheckState.Checked)
+        self.assertTrue(w.summary_btn.isEnabled())
+        self.assertTrue(w.translate_btn.isEnabled())
+        self.assertFalse(w.switch.isEnabled())
 
     def test_same_names_nested_and_shared_paper_refresh(self):
         w = self.window
@@ -419,6 +425,148 @@ class CheckboxTests(unittest.TestCase):
         checked, sources = store.paper_choices(keys)
         self.assertEqual(checked, set(keys[::2]))
         self.assertEqual(sources, {keys[i]: f"PDF{i}" for i in (0, 399, 400, 9999)})
+
+    def test_review_whole_tree_deduplicated_unfiltered_and_cancel(self):
+        w = self.window
+        nodes = self.prepare_categories()
+        self.click_category(nodes["FOLDER0A"])
+        w.paper_search.setText("hide every row")
+        w.include_sub.setChecked(True)
+        # The hierarchy and attachments change in Zotero before the click.
+        self.service.state["collections"][-1]["data"]["parentCollection"] = "FOLDER0B"
+        self.service.state["collections"].append({"key": "FOLDER0D", "data": {"name": "D", "parentCollection": "FOLDER0C"}})
+        self.service.state["items"]["PAPER0A0"]["data"]["collections"].append("FOLDER0B")
+        self.service.markdown("SUMM0001", "PAPER0C0", self.root / "SUM_test.md")
+        self.service.markdown("FULL0001", "PAPER0B0", self.root / "full.md")
+        self.service.paper("NODOC001", "No attachments", collections=["FOLDER0D"])
+        for i in range(55):
+            self.service.paper(f"DEEP{i:04}", f"Deep {i}", collections=["FOLDER0D"])
+        shown = []
+
+        def cancel(dialog):
+            table = dialog.findChild(QTreeWidget)
+            shown.append({table.topLevelItem(i).text(5): table.topLevelItem(i).text(0)
+                          for i in range(table.topLevelItemCount())})
+            return 0
+
+        with mock.patch.object(w, "smoke", False), mock.patch.object(ReviewDialog, "exec", cancel):
+            w.scan_button.click()
+            self.wait(lambda: shown)
+            self.assertEqual(len(shown[0]), 63)
+            self.assertEqual(shown[0]["NODOC001"], "缺少原文 PDF")
+            self.assertEqual(shown[0]["PAPER0C0"], "立即转换")
+            self.assertIn("DEEP0054", shown[0])
+            self.assertNotIn("PAPER0B0", shown[0])
+            w.include_sub.setChecked(False)
+            w.scan_button.click()
+            self.wait(lambda: len(shown) == 2)
+            self.assertEqual(len(shown[1]), 6)
+            self.assertNotIn("PAPER0C0", shown[1])
+        self.assertFalse(w.store.jobs())
+        self.assertFalse(w.checked_rows())
+        self.assertFalse(self.service.state["uploads"])
+
+    def test_review_translation_and_summary_while_previewing_other_folder(self):
+        w = self.window
+        nodes = self.prepare_categories()
+        self.click_category(nodes["FOLDER0C"])
+        self.wait(lambda: w._preview_token and not w._preview_busy)
+        self.service.state["protocol"] = 5
+        self.service.pdf("BILING01", "PAPER0A0", "双语_existing.pdf")
+        self.service.pdf("MONO0001", "PAPER0A1", "译文_only.pdf")
+        self.service.markdown("SUMM0001", "PAPER0B0", self.root / "SUM_test.md")
+        self.service.markdown("FULL0002", "PAPER0B1", self.root / "MD_test.md")
+        w.llm_key.setText("sk-test-key-123456")
+        reports = []
+
+        def confirm(dialog):
+            reports.append((dialog.windowTitle(), dialog.findChild(QTreeWidget).topLevelItemCount()))
+            return 1
+
+        with mock.patch.object(w, "smoke", False), mock.patch.object(ReviewDialog, "exec", confirm), \
+                mock.patch("zotero_mineru.gui.engine_command", return_value=["test"]), \
+                mock.patch.object(w.translator, "command") as translate, mock.patch.object(w.summarizer, "command") as summarize:
+            w.translate_btn.click()
+            self.wait(lambda: len(reports) == 1)
+            w.summary_btn.click()
+            self.wait(lambda: len(reports) == 2)
+            self.assertEqual(reports, [("扫描结果 · 双语 PDF", 6), ("扫描结果 · AI 总结", 6)])
+            queued = [call.args[1] for call in translate.call_args_list if call.args[0] == "enqueue"]
+            self.assertEqual({k for k, _ in queued[0]}, {"PAPER0" + key for key in ("A1","A2","A3","B0","B1","B2")})
+            summarize.assert_any_call("enqueue", [("PAPER0B1", "B paper 1")])
+        self.assertFalse(self.service.state["uploads"], "conversion first requires separate consent")
+
+    def test_review_confirm_converts_only_missing_and_chains_on_explicit_consent(self):
+        w = self.window
+        self.service.paper("NEWPDF01", "PDF without full text")
+        self.service.pdf("FILE0001", "NEWPDF01", "original.pdf")
+        self.service.paper("NOPDF001", "No PDF")
+        w.llm_key.setText("sk-test-key-123456")
+        w.engine.mineru_factory = self.service.engine.mineru_factory
+        w.engine.stable_seconds = 0
+        w.summarizer.close()
+        w.summarizer.join(5)
+
+        def confirm(dialog):
+            dialog.convert.setChecked(True)
+            return 1
+
+        with mock.patch.object(w, "smoke", False), mock.patch.object(ReviewDialog, "exec", confirm):
+            w.summary_btn.click()
+            self.wait(lambda: "NEWPDF01" in w.store.summaries())
+        self.assertEqual(set(w.store.jobs()), {"NEWPDF01"})
+        self.assertEqual(w.store.job("NEWPDF01")["stage"], "done")
+        self.assertTrue(w.store.summaries()["NEWPDF01"]["meta"]["approved"])
+        self.assertNotIn("NOPDF001", w.store.summaries())
+        self.assertFalse(w.config.data["summary_auto"])
+
+    def test_review_markdown_confirmation_excludes_existing_and_does_not_use_preview(self):
+        w = self.window
+        self.service.paper("TOREAD01", "Pending paper")
+        self.service.pdf("FIRSTPDF", "TOREAD01", "file.pdf")
+        self.service.markdown("ONLYCARD", "TOREAD01", self.root / "SUM_card.md")
+        self.service.paper("DELETED1", "Deleted paper")
+        self.service.state["items"]["DELETED1"]["data"]["deleted"] = 1
+        self.service.state["items"]["USERMD02"]["data"]["deleted"] = 1
+        w.paper_search.setText("invisible")
+        w.engine.mineru_factory = self.service.engine.mineru_factory
+        w.engine.stable_seconds = 0
+        with mock.patch.object(w, "smoke", False), mock.patch.object(ReviewDialog, "exec", return_value=1) as ask:
+            w.scan_button.click()
+            self.wait(lambda: len(self.service.state["attach_requests"]) == 2)
+            self.wait(lambda: not w._watching)
+            ask.assert_called_once()
+        sent = {d["parent_key"] for d in self.service.state["attach_requests"]}
+        self.assertEqual(sent, {"TOREAD01", "NOSUMMRY"})
+        self.assertFalse(w.store.summaries())
+
+    def test_review_ignores_stale_response_and_failed_scan(self):
+        from threading import Event
+        from zotero_mineru.clients import ZoteroClient, ServiceError
+        w = self.window
+        entered, release = Event(), Event()
+        real = ZoteroClient.papers
+
+        def block(client, *args):
+            entered.set()
+            release.wait(5)
+            return real(client, *args)
+
+        with mock.patch.object(w, "_confirm_review") as offer, mock.patch.object(QMessageBox, "warning") as warning:
+            with mock.patch.object(ZoteroClient, "papers", block):
+                try:
+                    w.scan_button.click()
+                    self.wait(entered.is_set)
+                    w.include_sub.toggle()
+                finally:
+                    release.set()
+                self.wait(lambda: w.scan_button.isEnabled())
+            with mock.patch.object(ZoteroClient, "papers", side_effect=ServiceError("模拟读取失败")):
+                w.scan_button.click()
+                self.wait(lambda: warning.called)
+            self.assertIn("模拟读取失败", warning.call_args.args[2])
+            offer.assert_not_called()
+            self.assertFalse(self.service.state["uploads"])
 
     def test_visible_scan_button_refreshes_collection(self):
         w = self.window
@@ -680,9 +828,9 @@ class CheckboxTests(unittest.TestCase):
         self.service.state.update(protocol=5, bridge_version="2.3.1")
         w.engine.command("bridge-check")
         self.wait(lambda: "2.3.1" in w.updates.plugin.text())
-        self.assertIn("更新至 2.3.5", w.updates.plugin.text())
+        self.assertIn("更新至 2.3.6", w.updates.plugin.text())
         self.assertIn("建议更新", w.connection.text())
-        self.service.state.update(bridge_version="2.3.5")
+        self.service.state.update(bridge_version="2.3.6")
         w.engine.command("bridge-check")
         self.wait(lambda: "已匹配" in w.updates.plugin.text())
         self.assertNotIn("建议更新", w.connection.text())
@@ -878,10 +1026,11 @@ class CheckboxTests(unittest.TestCase):
             APP.processEvents()
             time.sleep(0.05)
         self.window.llm_key.setText("sk-test-key-123456")
-        with mock.patch.object(QMessageBox, "question") as question, mock.patch.object(QMessageBox, "information") as info:
+        with mock.patch.object(self.window, "_confirm_review") as review:
             self.window.generate_summaries()
-        question.assert_not_called()
-        self.assertIn("勾选", info.call_args[0][2])
+            self.wait(lambda: review.called)
+        self.assertEqual(review.call_args.args[0], "summary")
+        self.assertEqual(len(review.call_args.args[3]), 4)
         self.assertEqual(self.service.state["attach_requests"], [])
 
 
