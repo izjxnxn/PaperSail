@@ -22,6 +22,7 @@ from zotero_mineru.upgrade import DB, MARKER
 from tools.package_release import digest
 
 HISTORY = {
+    "2.8.14": "40f483623af1cb0e25990e6ce82bd1eac7e7f1839eda539dc4a2214c091c44f1",
     "2.8.13": "2ac2f91a69d8c9794466505818d25062ff0ef4ca29a54f8057136e6160de4f8e",
     "2.8.9": "b19d5ff227d162fd4ff0d024181af9f1d2db6b266098cefbb241a6c6726cbc3a",
     "2.8.12": "90921b58ab8f8b2ba1c17d5566bec36aeea249260729ddf83e79c647a1a19af1",
@@ -32,6 +33,8 @@ HISTORY = {
     "2.8.6": "59ef01c33e84a801ee6fbabee63a6328c67113bb0ca156e24c861954881539e0",
 }
 INSTALLERS = {
+    "2.8.14": ("e78eff217ef18966bb269c7ebfd4dfa0177e87665d3b1157e9e3332ec3ec9a81",
+               "7b24a67f4839eb9922e1e56ec7ff9f6232c9a7a43501fce8decd5b7b992b0f9f"),
     "2.8.13": ("8f6ae2f03e254c550e512a52bdb66b7cd761f6174f83a2d3a892c54ef1265e5c",
                "60c05c109d4bd3c6be60d70a054cada880763ecf296b6b89f5d0415360e05db0"),
     "2.8.9": ("8a716faf3467ec0c3a4b39c6bbf47fc31c09088677c406e9d2de39e941f58abc",
@@ -71,7 +74,8 @@ def snapshot(path):
         db.row_factory = sqlite3.Row
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
-        assert len(tables) == 8
+        base = {"jobs", "selections", "translations", "summaries", "research", "tracking", "scholar_cache", "kv"}
+        assert set(tables) in (base, base | {"mineru_batches", "mineru_parts"})
         return {name: [dict(row) for row in db.execute(f"SELECT * FROM {name} ORDER BY 1")] for name in tables}
 
 
@@ -131,7 +135,10 @@ def compare(home, old):
     assert after.pairing == cfg.pairing
     assert json.loads(after.path.read_bytes())["extension_setting"] == {"value": "自定义配置"}
     now = snapshot(home / DB)
-    assert set(now) == set(tables)
+    added = set(now) - set(tables)
+    assert added in (set(), {"mineru_batches", "mineru_parts"})
+    assert all(not now[t] for t in added)
+    assert after.data["mineru_concurrency"] == cfg.data.get("mineru_concurrency", 20)
     for table, rows in tables.items():
         assert len(now[table]) == len(rows)
         for original, current in zip(rows, now[table]):

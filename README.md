@@ -2,9 +2,15 @@
 
 把 Zotero 个人文库里的论文整理成可检索的 Markdown、总结卡片和保留原文排版的双语 PDF。可以只处理一篇论文，也可以按分类批量处理、生成综述和追踪新文献。
 
-**Windows 10 / 11 x64 · V2.8.14 · 支持 Zotero 11**　[下载安装版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.14/PaperSail-2.8.14-Setup-x64.exe) · [下载便携版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.14/PaperSail-2.8.14-Portable-x64.zip) · [桥接插件 2.3.6](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.14/mineru-zotero-bridge.xpi) · [校验值](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.14/SHA256SUMS.txt) · [发布说明](https://github.com/izjxnxn/PaperSail/releases/tag/v2.8.14)
+**Windows 10 / 11 x64 · V2.8.15 · 支持 Zotero 11**　[下载安装版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/PaperSail-2.8.15-Setup-x64.exe) · [下载便携版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/PaperSail-2.8.15-Portable-x64.zip) · [桥接插件 2.3.6](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/mineru-zotero-bridge.xpi) · [校验值](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/SHA256SUMS.txt) · [发布说明](https://github.com/izjxnxn/PaperSail/releases/tag/v2.8.15)
 
-**从 2.8.8、2.8.9 或 2.8.13 正式版升级**　打开“设置 → 关于与更新 → 检查更新”，可直接下载 2.8.14，无需逐版升级。使用原 Windows 账户和原数据目录。2.8.5 用户请看[直接安装升级步骤](#upgrade-285)。
+**从旧版直接升级**　有更新入口的版本可打开“设置 → 关于与更新 → 检查更新”。使用原 Windows 账户和原数据目录。升级前请备份，旧版无法直接打开迁移后的任务库。详见[升级步骤](#upgrade-285)。
+
+## MinerU 云端解析
+
+- **批量并发上传**　在“设置 → MinerU 云端解析”中设置并发文献数，默认 20 篇，可选 1～50 篇。相同解析选项的文献一起申请上传链接，每批最多 50 份文件。云端排队和实际解析速度由 MinerU 决定。
+- **长文档自动拆分**　PDF 超过 200 页或 200 MB 时，在本机拆成每份最多 160 页的独立文件。仍超限时继续按页拆分，原件保持不变。全部解析完成后，按原始页序合并成一个 Markdown 附件。跨段表格和公式请对照原文复核。
+- **断点恢复与凭证提醒**　上传响应丢失时先核对云端进度。解析失败可单独重试失败分段。Token 过期时暂停提交并提示前往官网更换。请使用原账号的新 Token，保存后再继续。
 
 **Zotero 桥接插件单独更新。** 已安装官方发布的 2.3.4 或 2.3.5 且允许自动更新时，Zotero 会在检查插件更新时获取 2.3.6。首次安装、没有有效更新地址或插件已被禁用时，请看[桥接升级步骤](#bridge-update)。
 
@@ -34,8 +40,8 @@
 
 | 选择 | 适合谁 | 如何启动 |
 | --- | --- | --- |
-| 安装版（推荐） | 首次使用、从 2.8.5 直接升级、已有安装版 | 运行 `PaperSail-2.8.14-Setup-x64.exe`，以后从开始菜单打开“文舟 PaperSail” |
-| 便携版 | 不希望注册安装程序 | 将 `PaperSail-2.8.14-Portable-x64.zip` 完整解压到新文件夹，运行 `PaperSail.exe` |
+| 安装版（推荐） | 首次使用、从 2.8.5 直接升级、已有安装版 | 运行 `PaperSail-2.8.15-Setup-x64.exe`，以后从开始菜单打开“文舟 PaperSail” |
+| 便携版 | 不希望注册安装程序 | 将 `PaperSail-2.8.15-Portable-x64.zip` 完整解压到新文件夹，运行 `PaperSail.exe` |
 
 二选一即可。两种包都带有桥接插件和翻译引擎压缩包，无需 Python。便携版也默认使用当前 Windows 账户的数据目录。GitHub 自动生成的 Source code 仅供开发。Windows 程序未签名，建议从本仓库下载并对照校验值。
 
@@ -44,7 +50,7 @@
 1. 在“设置 → 关于与更新”点击“检查更新”。默认每天首次启动时自动检查。若今天已经检查过，手动检查可立即获取新版本。
 2. **使用安装版**时，点击“下载更新”。如希望发现新版后自动下载，请勾选“自动下载新版安装包，安装前仍需确认”并保存设置。程序会验证下载大小和 SHA-256。下载完成后，选择“退出并安装”或“任务结束后安装”，再按安装向导操作。可选择“下次退出时安装”或稍后处理。
 3. **继续使用便携版**时，在更新页面下载便携 ZIP。退出旧程序后解压到新目录，启动新版 `PaperSail.exe`。开启自动下载安装包会获取安装版，便携 ZIP 需要单独选择。
-4. 首次启动后，确认版本为 2.8.14，检查服务配置、历史任务和输出目录。使用随包的 **2.3.6** 桥接插件可启用快速预览和独立 PDF 结果写回。翻译引擎仍为 **BabelDocWorker 2.8.8 / BabelDOC 0.8.2**。
+4. 首次启动后，确认版本为 2.8.15，检查服务配置、历史任务和输出目录。使用随包的 **2.3.6** 桥接插件可启用快速预览和独立 PDF 结果写回。翻译引擎仍为 **BabelDocWorker 2.8.8 / BabelDOC 0.8.2**。
 
 **保留数据的条件**　使用同一台电脑、同一 Windows 账户和原数据目录。建议先从托盘退出并备份数据，尤其是使用自定义路径时。升级会保留原配置和任务库，并在首次迁移时创建快照。无需先卸载。安装仍由用户确认。
 
@@ -54,12 +60,12 @@
 
 ## 从 V2.8.5 直接升级并保留配置和历史任务
 
-**可以从 V2.8.5 直接安装 V2.8.14，无需逐版升级。** V2.8.5 公开版为解压运行的程序。新版单独安装，启动时沿用旧数据。
+**可以从 V2.8.5 直接安装 V2.8.15，无需逐版升级。** V2.8.5 公开版为解压运行的程序。新版单独安装，启动时沿用旧数据。
 
 1. **退出并备份。** 等转换、总结、综述与翻译结束。确认原有自动任务设置符合预期，再右击系统托盘图标退出。按 `Win + R`，输入 `%LOCALAPPDATA%\ZoteroMinerU`，把整个目录复制到安全位置。另行备份 Zotero 文库和链接附件、输出目录。保留旧程序文件夹。
 2. **安装到独立位置。** 运行上方安装版，默认路径是 `%LOCALAPPDATA%\Programs\PaperSail`。不要指向旧版 `dist`、文库或数据目录。已有 PaperSail 安装版可使用原安装位置。安装器会先检查程序锁、配置解密与任务库。
 3. **用同一份数据启动。** 默认用户直接从开始菜单打开文舟。旧版若用过 `MINERU_ZOTERO_HOME`，请继续让安装器、文舟及 Zotero 使用原路径。若用过 `--data-dir`，请在首次打开新版前给新快捷方式加回相同参数，默认快捷方式不会继承旧参数。
-4. **核对后再批量运行。** 首次迁移会在原数据目录的 `backups\before-2.8.14-*` 下保存已有的设置、桥接配对、术语表及任务库快照。核对服务配置、输出路径、历史记录与待处理任务，再按下文更新插件和引擎。原有自动任务可能恢复。确认正常后可移除旧快捷方式。
+4. **核对后再批量运行。** 首次迁移会在原数据目录的 `backups\before-2.8.15-*` 下保存已有的设置、桥接配对、术语表及任务库快照。核对服务配置、输出路径、历史记录与待处理任务，再按下文更新插件和引擎。原有自动任务可能恢复。确认正常后可移除旧快捷方式。
 
 > **如果打开后像全新安装**，先退出，不要重新配置或清空旧目录。核对 Windows 账户与自定义路径，确认原目录中有 `settings.json` 和 `jobs-v2.sqlite3`。升级检查报错时保留备份与报错信息。不要混用不同时点的数据库和 WAL 文件，也不要在新旧版本间交替写入。自动快照不含文库、外部输出、缓存或全部工作文件。换机或换账户可能需要重新填写受 Windows DPAPI 保护的密钥。
 
@@ -70,13 +76,13 @@
 文舟通过本机桥接插件接收文献变化并写入附件。插件声明兼容 Zotero 7 至 11.x 的个人文库。请先在 Zotero 的高级设置中允许本机其他应用与 Zotero 通信。
 
 1. **自动更新**　已安装 2.3.4 或 2.3.5 正式版时，在 Zotero 的“工具 → 插件”中允许自动更新。Zotero 按自己的检查周期读取[更新清单](https://github.com/izjxnxn/PaperSail/releases/latest/download/updates.json)。想立即检查时，点齿轮中的“检查更新”。已用 2.3.6 的用户无需重复安装。
-2. **手动安装**　首次使用、使用旧桥接 2.3.1 / 2.3.2、自动更新失败或升级 Zotero 11 后旧插件未启用时，下载[桥接 2.3.6](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.14/mineru-zotero-bridge.xpi)，或使用随包 XPI。在 Zotero 的“工具 → 插件 → 齿轮 → 从文件安装插件”选择该文件，按提示启用或重启。插件 ID 沿用原值，无需卸载旧插件。
+2. **手动安装**　首次使用、使用旧桥接 2.3.1 / 2.3.2、自动更新失败或升级 Zotero 11 后旧插件未启用时，下载[桥接 2.3.6](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/mineru-zotero-bridge.xpi)，或使用随包 XPI。在 Zotero 的“工具 → 插件 → 齿轮 → 从文件安装插件”选择该文件，按提示启用或重启。插件 ID 沿用原值，无需卸载旧插件。
 3. **核对版本**　回到文舟“设置 → 关于与更新”，点“重新检测”，确认显示 **2.3.6 已匹配**。更高的兼容版本可以保留。文舟安装器不会更改 Zotero 的更新偏好。
 
 ## 启用、升级与回退翻译引擎
 
 - **首次使用或从旧版升级**　打开“设置 → 关于与更新”。有旧引擎时点“升级至 2.8.8”，新装点“启用 2.8.8”。目标为 **BabelDocWorker 2.8.8 / BabelDOC 0.8.2**。等待校验与自检完成，再点“检查翻译引擎”。缺少的版面模型和字体首次按需下载，约 300 MB。只做 Markdown 或总结可跳过。
-- **离线导入**　如果随包资源缺失，使用“导入引擎包”选择 [BabelDocWorker-2.8.8-Windows-x64.zip](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.14/BabelDocWorker-2.8.8-Windows-x64.zip)，无需自行解压。模型和字体需另行准备，详见[资源说明](使用说明.md#engine-resources)。
+- **离线导入**　如果随包资源缺失，使用“导入引擎包”选择 [BabelDocWorker-2.8.8-Windows-x64.zip](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/BabelDocWorker-2.8.8-Windows-x64.zip)，无需自行解压。模型和字体需另行准备，详见[资源说明](使用说明.md#engine-resources)。
 - **独立更新**　点“检查引擎”可手动检查。默认每日检查，自动切换默认关闭。希望自动更新时勾选“空闲时自动下载、校验并切换”，再保存设置。此开关与主程序分开。
 - **回退**　结束翻译后点“回退至…”并确认。仅当上次受管理的引擎仍在且校验通过时可回退。回退后将暂停自动重装该版本。新装没有上一版可选。
 
@@ -95,7 +101,7 @@
 
 ## 开发与验证
 
-V2.8.14 基于 [V2.8.13 主分支提交 1415273](https://github.com/izjxnxn/PaperSail/commit/141527304d02d071dac4a626638427661fc8185d)。桥接沿用原 ID 与协议 5，按 [Zotero 11 开发文档](https://www.zotero.org/support/dev/zotero_11_for_developers) 声明上限 `11.*`。扫描使用个人文库的分类键和条目键，不依赖当前 Zotero 窗口或标签页。
+V2.8.15 基于 [V2.8.14](https://github.com/izjxnxn/PaperSail/commit/471ffceeb0f9979296e85a83b819fcaa0243353d)。使用合成文件联调 MinerU，20 篇文献共 21 个上传请求均成功。201 页样本拆为 160 页和 41 页，合并后的 201 个测试编号与原页序一致。只核对了长文档的解析结果，未评估任意版式的识别精度。
 
 使用 `tools/qa_real_zotero.py --catalog-benchmark` 在独立配置和模拟文库中核对 642 篇论文。Zotero 10.0.11、11.0 上两个重叠分类去重后有 100 篇，含两级子分类共 400 篇。按预置条目键核对，缺全文 200 篇、缺双语 PDF 320 篇、缺总结 266 篇。全流程另用真实 Zotero 11、BabelDocWorker 和本地模拟 MinerU、模型服务验证附件写回。未使用私人文献或真实付费服务。
 

@@ -53,7 +53,15 @@ def _dpapi(data: bytes, decrypt: bool = False) -> bytes:
         kernel.LocalFree(target.data)
 
 
+DEFAULT_MINERU_CONCURRENCY = 20
+
+
+def mineru_limit(value):
+    return min(50, max(1, value)) if type(value) is int else DEFAULT_MINERU_CONCURRENCY
+
+
 DEFAULTS = {
+    "mineru_concurrency": DEFAULT_MINERU_CONCURRENCY,
     "collections": [], "include_subcollections": True, "theme": "system",
     "model": "vlm", "language": "ch", "ocr": False, "formula": True, "table": True,
     "interval": 60, "zotero_port": 23119,
@@ -129,6 +137,7 @@ class Config:
                     self.scholar_keys[name] = _dpapi(base64.b64decode(blob), True).decode("utf-8")
                 except (OSError, ValueError, RuntimeError):
                     self.load_error = "无法解密文献数据库 API Key。"
+        self.data["mineru_concurrency"] = mineru_limit(self.data["mineru_concurrency"])
         if self.data["storage_mode"] not in ("import", "link"):
             self.data["storage_mode"] = "import"
         pairing_path = self.home / "bridge.json"

@@ -9,13 +9,16 @@ import time
 import uuid
 from pathlib import Path
 
-from .clients import TRANSLATION, MinerUClient, ServiceError, ZoteroClient, is_markdown_attachment, safe_message
-from .config import BRIDGE_MIN_PROTOCOL, BRIDGE_PROTOCOL, BRIDGE_TRANSLATION_PROTOCOL, BRIDGE_TRASH_PROTOCOL
-from .markdown import (check_pdf, fallback_base, join_parts, markdown_filename, markdown_from_zip, page_count,
-                       page_ranges, fingerprint, publish_file, write_text)
-from .store import ACTIVE, CLOUD, STATES, Store
+from concurrent.futures import ThreadPoolExecutor
 
-MAX_CLOUD_JOBS = 3
+from .clients import (BATCH_LIMIT, UPLOAD_TTL, TRANSLATION, MinerUClient, ServiceError, ZoteroClient,
+                      is_markdown_attachment, safe_message)
+from .config import (BRIDGE_MIN_PROTOCOL, BRIDGE_PROTOCOL, BRIDGE_TRANSLATION_PROTOCOL, BRIDGE_TRASH_PROTOCOL,
+                     mineru_limit)
+from .markdown import (check_pdf, fallback_base, join_parts, markdown_filename, markdown_from_zip,
+                       fingerprint, publish_file, write_text)
+from .pdf_splitter import prepare_pdf, upload_path, validate_manifest
+from .store import ACTIVE, CLOUD, STATES, Store
 
 
 def translation_label(job: dict) -> str:
@@ -89,6 +92,14 @@ class Engine(threading.Thread):
         self.next_scan = self.next_events = 0.0
         self.event_marker = None
         self.outdated_warned = False
+        self.auth_block = ""
+        self.verified = False
+        self.backoff = 0.0
+        self.trusted = set()
+        self.poll_due = {}
+        self.pending_choices = threading.Event()
+        self.uploads = {}
+        self.pool = ThreadPoolExecutor(max_workers=BATCH_LIMIT, thread_name_prefix="mineru-put")
         self._new_clients()
 
     def _new_clients(self):
@@ -98,11 +109,16 @@ class Engine(threading.Thread):
     def command(self, action: str, data=None):
         if action == "pause":
             self.pause_requested.set()
+        if action == "choice" and not data[1]:
+            self.pending_choices.set()
         self.commands.put((action, data))
 
     def close(self):
         self.stopping.set()
         self.commands.put(("stop", None))
+        if not self.is_alive():
+            self.pool.shutdown(wait=True)
+            self._collect()
 
     def log(self, value):
         self.emit("log", safe_message(value, self.token))
@@ -113,9 +129,10 @@ class Engine(threading.Thread):
     # ------------------------------------------------------------------ main loop
     def run(self):
         self.command("scan")
+        self.fast_tick = False
         while not self.stopping.is_set():
             try:
-                action, data = self.commands.get(timeout=0.5)
+                action, data = self.commands.get(timeout=0 if self.fast_tick else 0.5)
                 if action == "stop":
                     break
                 self.handle(action, data)
@@ -124,7 +141,9 @@ class Engine(threading.Thread):
             except Exception as error:
                 self.emit("error", safe_message(str(error), self.token))
                 self.log(str(error))
+            self.fast_tick = False
             if self.stopping.is_set() or not (self.watching or self.manual):
+                self._collect()
                 continue
             now = time.monotonic()
             if self.watching and now >= self.next_events:
@@ -149,10 +168,18 @@ class Engine(threading.Thread):
                 self._maybe_finish()
             except Exception as error:
                 self.log("队列处理错误：" + str(error))
+        self.pool.shutdown(wait=True)
+        self._collect()
         self.emit("finished", None)
 
     def handle(self, action: str, data):
         if action == "configure":
+            if data[1] != self.token:
+                self.trusted.clear()
+                self.poll_due.clear()
+                self.auth_block = ""
+                self.verified = False
+                self.emit("mineru_changed", None)
             self.settings, self.token = copy.deepcopy(data[0]), data[1]
             self._new_clients()
             self.next_scan = 0
@@ -166,7 +193,22 @@ class Engine(threading.Thread):
         elif action == "bridge-check":
             self._connect_bridge(required=False)
         elif action == "probe":
-            self.emit("probe", self.mineru.probe())
+            if time.time() < self.backoff:
+                raise ServiceError("MinerU 正在限流，请稍后检查连接。")
+            try:
+                batch_id = self.store.last_batch()
+                self.emit("probe", self.mineru.probe(batch_id))
+                if batch_id:
+                    self.auth_block = ""
+                    self._verified()
+            except ServiceError as error:
+                if error.auth:
+                    self._halt(error)
+                else:
+                    raise
+        elif self.auth_block and action in ("start", "start_review", "retry") and (
+                action != "retry" or data[0] == "jobs"):
+            raise ServiceError(self.auth_block)
         elif action in ("start", "start_review"):
             if action == "start_review" and self.watching:
                 raise ServiceError("已有转换批次正在运行，请在完成后重新扫描。")
@@ -206,6 +248,8 @@ class Engine(threading.Thread):
             self.scan(enqueue=self.watching)
         elif action == "choice":
             keys, enabled = data
+            if not enabled:
+                self.pending_choices.clear()
             if enabled and self.watching and self.requested is not None:
                 self.requested.update(keys)
             self.store.set_choices(keys, enabled)
@@ -560,47 +604,336 @@ class Engine(threading.Thread):
         self.scan(enqueue=self.watching)
 
     # ------------------------------------------------------------------ job pipeline
+    def _halt(self, error):
+        self.watching = False
+        self.manual.clear()
+        self.emit("watching", False)
+        message = safe_message(error, self.token)
+        if error.auth:
+            self.verified = False
+            if not self.auth_block:
+                self.emit("mineru_auth", (error.code, message))
+            self.auth_block = message
+        else:
+            self.emit("mineru_quota", message)
+        self.log(message)
+
+    def _verified(self):
+        if not self.verified:
+            self.verified = True
+            self.emit("mineru_verified", None)
+
+    def _error(self, job, error):
+        key = job["key"]
+        current = self.store.job(key)
+        if not current or current["stage"] not in ACTIVE:
+            return
+        message = safe_message(str(error) or type(error).__name__, self.token)
+        if isinstance(error, ServiceError) and (error.auth or error.code == "-60018"):
+            self._halt(error)
+            return  # Auth/credit pauses are not failures of the paper.
+        attempt = current["attempts"] + 1
+        resume = getattr(error, "resume_stage", None) or current["stage"]
+        if isinstance(error, ServiceError) and (error.code in ("429", "-60009") or error.delay):
+            self.backoff = max(self.backoff, time.time() + max(error.delay, min(300, 5 * 2 ** min(6, attempt - 1))))
+        if isinstance(error, ServiceError) and error.retryable and attempt <= 6:
+            due = max(self.backoff, time.time() + max(error.delay, min(300, 5 * 2 ** (attempt - 1))))
+            self.store.update(key, stage=resume, resume_stage=resume, attempts=attempt,
+                              error=message + f"（第 {attempt} 次自动重试）", next_try=due)
+        else:
+            self.store.update(key, stage="failed", resume_stage=resume, error=message, attempts=attempt)
+            self.manual.discard(key)
+        self.log(f"{current['title']}：{message}")
+
+    def _batch_error(self, jobs, error):
+        for job in jobs:
+            self._error(job, error)
+            if not (self.watching or self.manual):
+                break
+
+    def _paused(self):
+        return (self.pause_requested.is_set() or self.pending_choices.is_set() or self.stopping.is_set()
+                or not (self.watching or self.manual))
+
+    def _prepare(self, job):
+        key = job["key"]
+        children = ([self.zotero.item(key)] if key == job["pdf_key"] else
+                    [c for c in self.zotero.children(key) if not c["data"].get("deleted")])
+        attachments = [c for c in children if c["data"].get("itemType") == "attachment"]
+        if any(is_markdown_attachment(c["data"]) for c in attachments):
+            self.store.remove(key)
+            self.manual.discard(key)
+            self.log(f"《{job['title']}》已关联 Markdown，跳过转换。")
+            return
+        pdfs = [c for c in attachments if c["data"].get("contentType") == "application/pdf"
+                and c["data"].get("linkMode") != "linked_url"]
+        if not any(c["key"] == job["pdf_key"] for c in pdfs):
+            raise ServiceError("所选原 PDF 已移除，请重新扫描并确认原文。")
+        path = self._pdf_path(job)
+        source_sha = fingerprint(path)
+        parts = prepare_pdf(path, self.work_dir / key, key, source_sha)
+        self._advance_to(job, "upload", batch_id="", parts=parts, source_sha=source_sha, waits=0,
+                         markdown="", result_key="", exported="", progress=f"已核对 {len(parts)} 个 PDF 文件")
+        self.fast_tick = True
+
+    def _submit_groups(self, jobs):
+        groups = {}
+        for job in jobs:
+            options = job["options"] or self.options()
+            for part in job["parts"]:
+                if not part.get("uploaded") and not part.get("batch_id") and "first" in part:
+                    groups.setdefault(tuple(sorted(options.items())), []).append((job, part))
+        for options, entries in groups.items():
+            blocked = set()
+            for start in range(0, len(entries), BATCH_LIMIT):
+                if self._paused() or self.backoff > time.time():
+                    return
+                chunk = [(j, p) for j, p in entries[start:start+BATCH_LIMIT] if j["key"] not in blocked]
+                if not chunk:
+                    continue
+                members = {j["key"]: j for j, _ in chunk}
+                try:
+                    created = time.time()
+                    batch, urls = self.mineru.submit([p for _, p in chunk], dict(options))
+                    for (job, part), url in zip(chunk, urls):
+                        part.update(batch_id=batch, upload_url=url, expires=created + UPLOAD_TTL)
+                    self.store.record_batch(batch, created, members.values())
+                    self.trusted.add(batch)
+                    self._verified()
+                    self.log(f"MinerU 已分配 {len(chunk)} 个上传链接，涉及 {len(members)} 篇文献。")
+                except Exception as error:
+                    self._batch_error(members.values(), error)
+                    blocked.update(members)
+
+    def _poll_groups(self, jobs):
+        groups = {}
+        for job in jobs:
+            for part in job["parts"]:
+                batch = part.get("batch_id", job["batch_id"])
+                if not batch or part.get("zip_url"):
+                    continue
+                if (job["stage"] == "parsing" or batch not in self.trusted or part.get("sending")
+                        or (not part.get("uploaded") and part.get("expires", 0) <= time.time())):
+                    groups.setdefault(batch, {})[job["key"]] = job
+        failed = set()
+        for batch, members in groups.items():
+            if self._paused() or self.backoff > time.time():
+                return
+            if time.time() < self.poll_due.get(batch, 0):
+                for key in members:
+                    if key not in failed:
+                        self.store.update(key, next_try=self.poll_due[batch])
+                        failed.add(key)
+                continue
+            try:
+                rows = self.mineru.results(batch)
+                self.poll_due[batch] = time.time() + 5
+                self.store.polled(batch)
+                self.trusted.add(batch)
+                self._verified()
+            except Exception as error:
+                self._batch_error([j for k, j in members.items() if k not in failed], error)
+                failed.update(members)
+                continue
+            for key, job in members.items():
+                if key in failed:
+                    continue
+                try:
+                    self._accept_results(job, batch, rows)
+                except Exception as error:
+                    self._error(job, error)
+                    failed.add(key)
+        for job in jobs:
+            if job["key"] in failed or job["stage"] != "parsing":
+                continue
+            parts = job["parts"]
+            done = sum(bool(p.get("zip_url")) for p in parts)
+            if done == len(parts):
+                self._advance_to(job, "download", progress="云端解析完成，准备下载")
+                self.fast_tick = True
+            elif not all(p["uploaded"] for p in parts):
+                self._advance_to(job, "upload", progress="等待重新申请上传链接")
+            else:
+                pending = next(p for p in parts if not p.get("zip_url"))
+                progress = f"{pending.get('label', '云端处理中')} · 已完成 {done}/{len(parts)} 份"
+                self.store.update(job["key"], progress=progress, error="", attempts=0, next_try=time.time()+5)
+
+    def _accept_results(self, job, batch, rows):
+        parts = job["parts"]
+        labels = {"pending": "云端排队中", "running": "云端解析中", "converting": "云端格式转换"}
+        migrate = False
+        failures = []
+        for part in parts:
+            if part.get("batch_id", job["batch_id"]) != batch or part.get("zip_url"):
+                continue
+            row = rows.get(part["data_id"])
+            if not row:
+                raise ServiceError("批次结果暂缺对应文件，保留原任务等待核对。", retryable=True)
+            state = row.get("state")
+            if state == "failed":
+                part.update(uploaded=False, upload_url="", sending=False, waits=0)
+                if "first" in part and not part.get("legacy"):
+                    part.update(batch_id="", data_id=uuid.uuid4().hex)
+                else:
+                    part["replace_legacy"] = True
+                failures.append(safe_message(row.get("err_msg", ""), self.token))
+                continue
+            if state == "waiting-file":
+                if part.get("uploaded") or part.get("sending"):
+                    part["waits"] = part.get("waits", 0) + 1
+                    if part["waits"] >= 24:
+                        part.update(uploaded=False, sending=False, waits=0, expires=0)
+                        self.store.update(job["key"], parts=parts)
+                        raise ServiceError("服务端尚未确认接收。请核对后手动重试该文件。", resume_stage="upload")
+                    part["label"] = "等待云端确认上传"
+                elif "first" not in part or part.get("legacy"):
+                    migrate = True
+                elif part["expires"] <= time.time():
+                    part.update(batch_id="", upload_url="", data_id=uuid.uuid4().hex)
+                continue
+            if state not in labels and state != "done":
+                raise ServiceError("未知的 MinerU 解析状态，保留原批次。")
+            part.update(uploaded=True, sending=False, upload_url="", waits=0)
+            if state == "done":
+                if not row.get("full_zip_url"):
+                    raise ServiceError("MinerU 结果缺少下载地址。", retryable=True)
+                part["zip_url"] = row["full_zip_url"]
+            else:
+                part["label"] = labels[state]
+                progress = row.get("extract_progress") or {}
+                if progress.get("total_pages"):
+                    part["label"] += f" {progress.get('extracted_pages', 0)}/{progress['total_pages']} 页"
+        if failures:
+            self.store.update(job["key"], parts=parts)
+            raise ServiceError(f"MinerU 有 {len(failures)} 份解析失败，重试只提交失败的分段。{failures[0]}",
+                               resume_stage="upload")
+        if migrate:
+            parts = self._migrate(job)
+        self.store.update(job["key"], parts=parts)
+
+    def _migrate(self, job):
+        for old in job["parts"]:
+            old.setdefault("batch_id", job["batch_id"])
+        key = job["key"]
+        job["parts"] = prepare_pdf(self._pdf_path(job), self.work_dir / key, key,
+                                   job["source_sha"], previous=job["parts"])
+        return job["parts"]
+
+    def _dispatch(self, job):
+        key = job["key"]
+        part = next((p for p in job["parts"] if not p["uploaded"]), None)
+        if part is None:
+            self._advance_to(job, "parsing", progress="已上传，等待云端解析")
+            return
+        if part.get("sending"):
+            self.store.update(key, next_try=time.time()+5, progress="等待云端确认上传")
+            return
+        if part.get("batch_id") not in self.trusted or part["expires"] <= time.time():
+            return
+        validate_manifest(job["parts"])
+        path = upload_path(self._pdf_path(job), self.work_dir / key, part)
+        if self._paused() or not self.store.selected(key) or part["expires"] <= time.time():
+            return
+        part["sending"] = True  # On crash, query the old batch before deciding whether a PUT is necessary.
+        self.store.update(key, parts=job["parts"], progress=f"上传 PDF · {part.get('page_ranges') or '全文'}")
+        future = self.pool.submit(self.mineru.upload, part["upload_url"], path)
+        self.uploads[key] = (future, part["data_id"])
+        future.add_done_callback(lambda _: self.commands.put(("uploaded", None)))
+
+    def _collect(self):
+        changed = False
+        for key, (future, ident) in list(self.uploads.items()):
+            if not future.done():
+                continue
+            del self.uploads[key]
+            job = self.store.job(key)
+            if not job or job["stage"] != "upload":
+                continue
+            part = next((p for p in job["parts"] if p["data_id"] == ident), None)
+            if not part:
+                continue
+            changed = True
+            try:
+                future.result()
+            except Exception as error:
+                code = getattr(error, "code", "")
+                part["sending"] = code == "uncertain" or (code.isdecimal() and int(code) >= 500)
+                if code == "signed-url":
+                    part["expires"] = 0
+                    error = ServiceError("上传链接失效，将先核对云端状态。", retryable=True)
+                self.store.update(key, parts=job["parts"])
+                self._error(job, error)
+            else:
+                part.update(uploaded=True, sending=False, upload_url="")
+                count = sum(p["uploaded"] for p in job["parts"])
+                stage = "parsing" if count == len(job["parts"]) else "upload"
+                self._advance_to(job, stage, parts=job["parts"], progress=f"已上传 {count}/{len(job['parts'])} 份")
+        return changed
+
     def process_one(self):
-        if self.stopping.is_set() or self.pause_requested.is_set():
+        changed = self._collect()
+        if self._paused() or self.auth_block:
             return
         permitted = (self.allowed if self.watching else set()) | self.manual
-        jobs = self.store.runnable(permitted)
-        cloud = sum(j["stage"] in CLOUD for j in jobs)
+        jobs = sorted(self.store.runnable(permitted), key=lambda j: (j["next_try"], j["created"]))
         now = time.time()
-        ready = [j for j in jobs if j["next_try"] <= now and (j["stage"] != "queued" or cloud < MAX_CLOUD_JOBS)]
-        if not ready:
-            return
-        ready.sort(key=lambda j: (j["stage"] == "queued", j["next_try"], j["created"]))
-        job = self.store.job(ready[0]["key"])
-        if not self.store.selected(job["key"]):
-            self.allowed.discard(job["key"])
-            self.manual.discard(job["key"])
-            return
-        try:
-            self.advance(job)
-        except Exception as error:
-            current = self.store.job(job["key"])
-            if current is None or current["stage"] not in ACTIVE:
-                return
-            job = current
-            attempt = job["attempts"] + 1
-            message = safe_message(str(error) or type(error).__name__, self.token)
-            if isinstance(error, ServiceError) and error.retryable and attempt <= 6:
-                resume = error.resume_stage or job["stage"]
-                self.store.update(job["key"], stage=resume, resume_stage=resume, attempts=attempt,
-                                  error=message + f"（第 {attempt} 次自动重试）",
-                                  next_try=time.time() + min(300, 5 * 2 ** (attempt - 1)))
-            else:
-                self.store.update(job["key"], stage="failed", resume_stage=getattr(error, "resume_stage", None) or job["stage"],
-                                  error=message, attempts=attempt)
-                self.manual.discard(job["key"])
-            self.log(f"{job['title']}：{message}")
-            if isinstance(error, ServiceError) and error.auth:
-                self.watching = False
-                self.manual.clear()
-                self.emit("watching", False)
-                self.emit("error", message)
-        finally:
+        limit = mineru_limit(self.settings.get("mineru_concurrency"))
+        ready = [j for j in jobs if j["next_try"] <= now and j["key"] not in self.uploads
+                 and self.store.selected(j["key"])]
+        if now >= self.backoff:
+            active = [self.store.job(j["key"]) for j in ready if j["stage"] in CLOUD]
+            for job in active[:]:
+                if any(p.get("replace_legacy") for p in job["parts"]):
+                    try:
+                        self.store.update(job["key"], parts=self._migrate(job))
+                    except Exception as error:
+                        self._error(job, error)
+                        active.remove(job)
+            if active:
+                self._poll_groups(active)
+                changed = True
+            slots = limit - sum(j["stage"] in CLOUD for j in jobs)
+            for entry in [j for j in ready if j["stage"] == "queued"][:max(0, slots)]:
+                if self._paused() or time.time() < self.backoff:
+                    break
+                try:
+                    self._prepare(self.store.job(entry["key"]))
+                except Exception as error:
+                    self._error(entry, error)
+                changed = True
+            live = self.store.runnable(permitted)
+            # When the user lowers the limit, let accepted work finish and stop admitting new papers.
+            remaining = max(0, limit - len(self.uploads) - sum(r["stage"] == "parsing" for r in live))
+            candidates = sorted((r for r in live if r["stage"] == "upload" and r["key"] not in self.uploads),
+                                key=lambda r: r["created"])
+            uploads = [self.store.job(r["key"]) for r in candidates[:remaining]
+                       if r["next_try"] <= time.time() and self.store.selected(r["key"])]
+            self._submit_groups(uploads)
+            prepared = {j["key"] for j in active}
+            for entry in uploads:
+                if entry["key"] not in prepared:
+                    continue
+                if self._paused() or len(self.uploads) >= limit or time.time() < self.backoff:
+                    break
+                job = self.store.job(entry["key"])
+                if job["stage"] == "upload" and job["next_try"] <= time.time():
+                    try:
+                        self._dispatch(job)
+                    except Exception as error:
+                        self._error(job, error)
+        for entry in ready:
+            if self._paused():
+                break
+            if entry["stage"] in ("queued", *CLOUD) or (entry["stage"] == "download" and now < self.backoff):
+                continue
+            try:
+                self.advance(self.store.job(entry["key"]))
+            except Exception as error:
+                self._error(entry, error)
+            self.fast_tick = True
+            changed = True
+            break
+        if changed:
             self.publish()
 
     def _advance_to(self, job: dict, stage: str, **values):
@@ -631,88 +964,7 @@ class Engine(threading.Thread):
 
     def advance(self, job: dict):
         stage, key = job["stage"], job["key"]
-        if stage == "queued":
-            children = ([self.zotero.item(key)] if key == job["pdf_key"] else
-                        [c for c in self.zotero.children(key) if not c["data"].get("deleted")])
-            attachments = [c for c in children if c["data"].get("itemType") == "attachment"]
-            if any(is_markdown_attachment(c["data"]) for c in attachments):
-                self.store.remove(key)
-                self.manual.discard(key)
-                self.log(f"《{job['title']}》已关联 Markdown，跳过转换。")
-                return
-            pdfs = [c for c in attachments if c["data"].get("contentType") == "application/pdf"
-                    and c["data"].get("linkMode") != "linked_url"]
-            if not any(c["key"] == job["pdf_key"] for c in pdfs):
-                raise ServiceError("所选原 PDF 已移除，请重新扫描并确认原文。")
-            path = self._pdf_path(job)
-            source_sha = fingerprint(path)
-            pages = page_count(path)
-            ranges = page_ranges(pages)
-            stamp = uuid.uuid4().hex[:12]
-            parts = [{"name": f"{key}.pdf", "data_id": f"{key}_{stamp}_{n + 1}", "page_ranges": r,
-                      "uploaded": False, "zip_url": "", "zip": ""} for n, r in enumerate(ranges)]
-            batch, urls = self.mineru.submit(parts, job["options"] or self.options())
-            for part, url in zip(parts, urls):
-                part["upload_url"] = url
-            note = f"（共 {pages} 页，分 {len(parts)} 段解析）" if len(parts) > 1 else ""
-            self._advance_to(job, "upload", batch_id=batch, parts=parts, source_sha=source_sha, waits=0,
-                             markdown="", result_key="", exported="", progress="已创建云端任务" + note)
-            self.log(f"已提交 MinerU：{job['title']}{note}")
-        elif stage == "upload":
-            parts = job["parts"]
-            rows = self.mineru.results(job["batch_id"])
-            for part in parts:
-                if self.pause_requested.is_set() or self.stopping.is_set():
-                    return
-                if part["uploaded"]:
-                    continue
-                row = rows.get(part["data_id"], {})
-                if row.get("state") == "failed":
-                    raise ServiceError("MinerU 任务失败：" + safe_message(row.get("err_msg", ""), self.token), resume_stage="queued")
-                if row.get("state", "waiting-file") == "waiting-file":
-                    path = self._pdf_path(job)
-                    if self.pause_requested.is_set() or self.stopping.is_set():
-                        return
-                    self.mineru.upload(part["upload_url"], path)
-                part["uploaded"] = True
-                self.store.update(key, parts=parts)
-            self._advance_to(job, "parsing", parts=parts, progress="PDF 已上传，等待云端解析")
-        elif stage == "parsing":
-            parts = job["parts"]
-            rows = self.mineru.results(job["batch_id"])
-            states, done_pages, total_pages = [], 0, 0
-            for part in parts:
-                row = rows.get(part["data_id"]) or (next(iter(rows.values())) if len(rows) == 1 and len(parts) == 1 else {})
-                state = row.get("state", "waiting-file")
-                if state == "failed":
-                    raise ServiceError("MinerU 解析失败：" + safe_message(row.get("err_msg", "未知原因"), self.token), resume_stage="queued")
-                if state == "done":
-                    if not row.get("full_zip_url"):
-                        raise ServiceError("MinerU 已完成但未返回结果下载地址。", retryable=True)
-                    part["zip_url"] = row["full_zip_url"]
-                progress = row.get("extract_progress") or {}
-                done_pages += int(progress.get("extracted_pages") or 0)
-                total_pages += int(progress.get("total_pages") or 0)
-                states.append(state)
-            if all(s == "done" for s in states):
-                self._advance_to(job, "download", parts=parts, progress="云端解析完成，准备下载")
-            elif "waiting-file" in states:
-                # A successful PUT may precede MinerU's background upload scan.
-                if job["waits"] >= 24:
-                    for part, state in zip(parts, states):
-                        if state == "waiting-file":
-                            part["uploaded"] = False
-                    self.store.update(key, parts=parts, waits=0)
-                    raise ServiceError("PDF 已上传但服务端迟迟未接收，点击“重试失败”将重新上传。", resume_stage="upload")
-                self.store.update(key, attempts=0, waits=job["waits"] + 1, error="", next_try=time.time() + 5,
-                                  progress="PDF 已上传，等待服务端接收")
-            else:
-                labels = {"pending": "云端排队中", "running": "云端解析中", "converting": "云端格式转换"}
-                text = labels.get(next((s for s in states if s != "done"), ""), "云端处理中")
-                if total_pages:
-                    text += f" · {done_pages}/{total_pages} 页"
-                self.store.update(key, progress=text, error="", attempts=0, waits=0, next_try=time.time() + 5)
-        elif stage == "download":
+        if stage == "download":
             parts = job["parts"]
             for n, part in enumerate(parts):
                 if self.pause_requested.is_set() or self.stopping.is_set():
@@ -720,11 +972,21 @@ class Engine(threading.Thread):
                 target = self.work_dir / key / f"part{n + 1}.zip"
                 if part.get("zip") and Path(part["zip"]).is_file():
                     continue
-                self.mineru.download(part["zip_url"], target, self.stopping.is_set)
+                try:
+                    self.mineru.download(part["zip_url"], target, self.stopping.is_set)
+                except ServiceError as error:
+                    if error.resume_stage == "parsing":
+                        part["refreshes"] = part.get("refreshes", 0) + 1
+                        part["zip_url"] = ""
+                        self.store.update(key, parts=parts)
+                        if part["refreshes"] >= 6:
+                            raise ServiceError("下载链接多次失效，请稍后重新查询。", resume_stage="parsing") from error
+                    raise
                 part["zip"] = str(target)
                 self.store.update(key, parts=parts, progress=f"已下载结果 {n + 1}/{len(parts)}")
             self.store.update(key, stage="build", resume_stage="build", next_try=0, parts=parts, progress="结果已下载")
         elif stage == "build":
+            validate_manifest(job["parts"])
             pieces, embedded, missing = [], 0, 0
             for part in job["parts"]:
                 archive = Path(part.get("zip") or "")
@@ -734,6 +996,10 @@ class Engine(threading.Thread):
                 try:
                     piece, e, m = markdown_from_zip(archive)
                 except ServiceError as error:
+                    if error.resume_stage == "queued" and "first" in part and not part.get("legacy"):
+                        part.update(zip="", zip_url="", uploaded=False, batch_id="", data_id=uuid.uuid4().hex)
+                        self.store.update(key, parts=job["parts"])
+                        raise ServiceError(str(error), resume_stage="upload") from error
                     if error.resume_stage == "download":
                         part["zip"] = ""
                         self.store.update(key, parts=job["parts"])
@@ -801,6 +1067,11 @@ class Engine(threading.Thread):
             self._advance_to(job, "done", exported=exported, progress=progress)
             if mode == "import":
                 shutil.rmtree(self.work_dir / key, ignore_errors=True)
+            else:
+                for part in job["parts"]:
+                    name = part.get("local")
+                    if name and Path(name).name == name:
+                        (self.work_dir / key / name).unlink(missing_ok=True)
             # Untick finished papers so deleting the Markdown later never triggers a silent re-conversion.
             self.store.set_selected(key, False)
             for paper in self.papers:

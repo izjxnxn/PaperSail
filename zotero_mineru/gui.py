@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from . import __version__, updates
 from .update_ui import UpdateBox
 from .clients import ServiceError, ZoteroClient, file_url_to_path
-from .config import BRIDGE_TRANSLATION_PROTOCOL, Config
+from .config import BRIDGE_TRANSLATION_PROTOCOL, Config, mineru_limit
 from .engine import Engine
 from .paper_model import (CHILD_ROLE, HEADERS, PAPER_ROLE, PROGRESS_ROLE, SUMMARY_COLUMN,
                           PaperModel, translation_percent)
@@ -76,7 +76,7 @@ HELP = """
 <li><b>论文条目下已经有 Markdown 附件的，一律跳过，不会重复转换。</b></li>
 <li>文件名为 <b>MD_作者_论文名称.md</b>，作者与标题的写法与 Zotero 给 PDF 命名时一致（如“Liu 等”“Wu和Cervera”）。</li>
 <li>图片以 Base64 形式<b>内嵌在 Markdown 文件内部</b>，没有额外的图片文件夹，单个 .md 文件可以随意复制到其他地方。</li>
-<li>超过 200 页的 PDF 会自动分段提交给 MinerU，结果按页序合并成一个文件。</li>
+<li>PDF 超过 200 页或 200 MB 时，自动拆为每份最多 160 页的文件，按原始页序合并结果。每批最多 50 份。</li>
 </ul>
 <h3>Markdown 保存在哪里</h3>
 <p><b>存入 Zotero（默认）</b>：Markdown 作为普通附件保存在 Zotero 数据目录的 storage 中，随 Zotero 同步；
@@ -264,6 +264,10 @@ class Window(QMainWindow):
         layout.addWidget(self.tabs, 1)
         self.setCentralWidget(shell)
         self.statusBar().setSizeGripEnabled(False)
+        self.mineru_warning = QPushButton()
+        self.mineru_warning.clicked.connect(self._open_mineru_settings)
+        self.mineru_warning.hide()
+        self.statusBar().addPermanentWidget(self.mineru_warning)
         self.statusBar().addPermanentWidget(label(f"PaperSail   {__version__}"))
         self.statusBar().showMessage("就绪")
         self.resource_progress_text = QLabel()
@@ -632,6 +636,14 @@ class Window(QMainWindow):
         token_row.addWidget(probe)
         form.addRow("API Token", token_row)
         form.addRow("获取 Token", self._link("打开 MinerU API 管理页面（登录后创建 Token）", "https://mineru.net/apiManage/token"))
+        self.token_state = QLabel("尚未验证")
+        self.token_state.setWordWrap(True)
+        form.addRow("Token 状态", self.token_state)
+        self.mineru_concurrency = NumberBox()
+        self.mineru_concurrency.setRange(1, 50)
+        self.mineru_concurrency.setSuffix(" 篇")
+        self.mineru_concurrency.setToolTip("默认 20 篇，允许 1～50 篇。每篇同时上传一份，云端排队由 MinerU 管理。")
+        form.addRow("并发文献数", self.mineru_concurrency)
         self.model = ChoiceBox()
         self.model.addItem("VLM 高精度模型（推荐）", "vlm")
         self.model.addItem("Pipeline 传统模型", "pipeline")
@@ -649,7 +661,8 @@ class Window(QMainWindow):
             flags.addWidget(widget)
         flags.addStretch()
         form.addRow("解析选项", flags)
-        disclosure = QLabel("确认转换后会将原文 PDF 上传至 MinerU 云端。单个 PDF 上限 200 MB，超过 200 页自动分段解析。")
+        disclosure = QLabel("确认后将 PDF 上传至 MinerU。超过 200 页或 200 MB 时自动拆分，每份最多 160 页、200 MB。"
+                            "每批最多 50 份，按原页序合并。账号每天前 1000 页享最高优先级，超出后优先级降低。")
         disclosure.setWordWrap(True)
         disclosure.setObjectName("muted")
         form.addRow(disclosure)
@@ -1190,6 +1203,7 @@ class Window(QMainWindow):
         QApplication.instance().styleHints().colorSchemeChanged.connect(self._theme_changed)
         self._theme_changed()
         self.token.setText(self.config.token)
+        self.mineru_concurrency.setValue(mineru_limit(d.get("mineru_concurrency")))
         self.output.setText(d["output_root"])
         self.include_sub.setChecked(d["include_subcollections"])
         self.model.setCurrentIndex(max(0, self.model.findData(d["model"])))
@@ -1297,6 +1311,7 @@ class Window(QMainWindow):
                 "collections": self.selected_collections() if self.tree.topLevelItemCount() else self.config.data["collections"],
                 "include_subcollections": self.include_sub.isChecked(),
                 "model": self.model.currentData(), "language": self.language.currentData(),
+                "mineru_concurrency": self.mineru_concurrency.value(),
                 "ocr": self.ocr.isChecked(), "formula": self.formula.isChecked(), "table": self.tables_flag.isChecked(),
                 "storage_mode": self.storage_mode.currentData(), "export_copy": self.export_copy.isChecked(),
                 "interval": self.interval.value(), "zotero_port": self.port.value(), "resume_switch": self.resume.isChecked()})
@@ -1680,6 +1695,31 @@ class Window(QMainWindow):
                 return
         if self.save_settings():
             self.engine.command("start", [r["key"] for r in pending])
+
+    def _open_mineru_settings(self):
+        self.restore()
+        self.tabs.setCurrentWidget(self.settings_page)
+        self.token.setFocus()
+        self.token.selectAll()
+
+    def _mineru_notice(self, code, message):
+        expired = code == "A0211"
+        title = "MinerU API Token 已过期" if expired else "MinerU 认证未通过"
+        self.token_state.setText(message)
+        self.mineru_warning.setText(title + " · 打开设置")
+        self.mineru_warning.show()
+        if not self.isVisible() and self.tray.isVisible():
+            self.tray.showMessage(title, message)
+        box = QMessageBox(QMessageBox.Icon.Warning, title,
+                          message + "\n\n已暂停提交并保留任务进度。请使用原账号的有效 Token，保存设置后继续原任务。",
+                          parent=self)
+        official = box.addButton("前往官网获取 Token", QMessageBox.ButtonRole.ActionRole)
+        settings = box.addButton("打开设置", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后处理", QMessageBox.ButtonRole.RejectRole)
+        box.open()
+        box.buttonClicked.connect(lambda button: QDesktopServices.openUrl(QUrl("https://mineru.net/apiManage/token"))
+                                  if button == official else self._open_mineru_settings() if button == settings else None)
+        self._token_dialog = box
 
     def probe(self):
         if self.save_settings():
@@ -2373,6 +2413,17 @@ class Window(QMainWindow):
         elif kind == "log":
             self.logs.append(datetime.now().strftime("%H:%M:%S") + "  " + str(data))
             logging.info("%s", data)
+        elif kind == "mineru_auth":
+            self._mineru_notice(*data)
+        elif kind == "mineru_quota":
+            self.settings_message.setText(data)
+            self.statusBar().showMessage(data)
+            self.tray.showMessage("MinerU 今日任务额度已用完", data)
+        elif kind in ("mineru_verified", "mineru_changed"):
+            self.mineru_warning.hide()
+            self.token_state.setText("已验证" if kind == "mineru_verified" else "Token 已更换，尚未验证")
+            if hasattr(self, "_token_dialog"):
+                self._token_dialog.close()
         elif kind in ("error", "probe"):
             self.settings_message.setText(str(data))
             self.statusBar().showMessage(str(data), 20000)

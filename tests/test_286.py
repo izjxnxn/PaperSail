@@ -41,6 +41,10 @@ def advance_to(e,s,k,stage):
     for _ in range(12):
         if s.job(k)['stage']==stage: return
         e.process_one()
+        if e.uploads:
+            from concurrent.futures import wait
+            wait([f for f, _ in e.uploads.values()], timeout=10)
+            e._collect()
     raise AssertionError(s.job(k)['stage'])
 
 class ConversionTests(unittest.TestCase):
@@ -140,6 +144,7 @@ class ConversionTests(unittest.TestCase):
 
             with mock.patch.object(e.mineru,"upload",side_effect=pause):
                 e.process_one()
+                h.settle()
             self.assertEqual(len(h.state["uploads"]),1)
             e.handle("pause",None)
             advance_to(e,s,k,"build")
@@ -175,11 +180,13 @@ class ConversionTests(unittest.TestCase):
 
     def test_pin(self):
         with base("pin") as (h,e,s,k):
-            h.pdf("PDFKEY02",k,"other.pdf",content=b"%PDF-selected")
+            from test_core import real_pdf
+            selected = real_pdf(2)
+            h.pdf("PDFKEY02",k,"other.pdf",content=selected)
             e.handle("source",(k,"PDFKEY02"))
             e.handle("start",[k])
             h.drain()
-            self.assertEqual(h.state["uploads"],[b"%PDF-selected"])
+            self.assertEqual(h.state["uploads"],[selected])
 
     def test_translation_only(self):
         with base("translation") as (h,e,s,k):

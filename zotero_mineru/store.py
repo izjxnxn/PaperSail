@@ -80,6 +80,12 @@ class Store:
                 CREATE INDEX IF NOT EXISTS summary_queue ON summaries(stage,next_try,created);
                 CREATE INDEX IF NOT EXISTS translation_queue ON translations(stage,next_try,created);
                 CREATE INDEX IF NOT EXISTS conversion_queue ON jobs(stage,next_try,created);
+                CREATE TABLE IF NOT EXISTS mineru_batches (
+                    batch_id TEXT PRIMARY KEY, created REAL NOT NULL, last_poll REAL NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS mineru_parts (
+                    job_key TEXT NOT NULL, ordinal INTEGER NOT NULL, batch_id TEXT NOT NULL,
+                    data_id TEXT NOT NULL UNIQUE, data TEXT NOT NULL, PRIMARY KEY(job_key,ordinal));
+                CREATE INDEX IF NOT EXISTS batch_members ON mineru_parts(batch_id);
             """)
             columns = {r["name"] for r in self.db.execute("PRAGMA table_info(jobs)")}
             for name in ("source_sha", "exported", "attach_mode", "waits"):
@@ -130,19 +136,52 @@ class Store:
                                    (key, created)).fetchone() is not None
 
     def update(self, key: str, **values) -> None:
+        with self.lock, self.db:
+            self._update(key, values)
+
+    def _update(self, key, values):
         if not values.keys() <= FIELDS:
             raise ValueError("Invalid job fields")
-        if "parts" in values and not isinstance(values["parts"], str):
-            values["parts"] = json.dumps(values["parts"], ensure_ascii=False)
+        if "parts" in values:
+            parts = values.pop("parts")
+            if isinstance(parts, str):
+                parts = json.loads(parts)
+            self.db.execute("DELETE FROM mineru_parts WHERE job_key=?", (key,))
+            # Old, already-submitted v2.8.14 jobs keep their original JSON representation.
+            if parts and "first" in parts[0]:
+                self.db.executemany("INSERT INTO mineru_parts VALUES(?,?,?,?,?)", (
+                    (key, i, part["batch_id"], part["data_id"], json.dumps(part, ensure_ascii=False))
+                    for i, part in enumerate(parts)))
+                values["parts"] = "[]"
+            else:
+                values["parts"] = json.dumps(parts, ensure_ascii=False)
         values["updated"] = time.time()
-        with self.lock, self.db:
-            self.db.execute("UPDATE jobs SET " + ",".join(name + "=?" for name in values) + " WHERE key=?",
-                            [*values.values(), key])
+        self.db.execute("UPDATE jobs SET " + ",".join(name + "=?" for name in values) + " WHERE key=?",
+                        [*values.values(), key])
 
-    @staticmethod
-    def _row(row) -> dict:
+    def record_batch(self, batch, created, jobs):
+        # Publish all mappings atomically before any PUT can start.
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO mineru_batches(batch_id,created) VALUES (?,?)", (batch, created))
+            for job in jobs:
+                self._update(job["key"], dict(batch_id=batch, parts=job["parts"], next_try=0,
+                                               progress="已申请上传链接", error=""))
+
+    def polled(self, batch):
+        with self.lock, self.db:
+            self.db.execute("UPDATE mineru_batches SET last_poll=? WHERE batch_id=?", (time.time(), batch))
+
+    def last_batch(self):
+        with self.lock:
+            row = self.db.execute("SELECT batch_id FROM jobs WHERE batch_id<>'' ORDER BY updated DESC LIMIT 1").fetchone()
+            return row[0] if row else ""
+
+    def _row(self, row) -> dict:
         job = dict(row)
         job["parts"] = json.loads(job["parts"] or "[]")
+        if not job["parts"]:
+            job["parts"] = [json.loads(r[0]) for r in self.db.execute(
+                "SELECT data FROM mineru_parts WHERE job_key=? ORDER BY ordinal", (job["key"],))]
         job["options"] = json.loads(job["options"] or "{}")
         return job
 
@@ -163,7 +202,7 @@ class Store:
     def job(self, key: str) -> dict | None:
         with self.lock:
             row = self.db.execute("SELECT * FROM jobs WHERE key=?", (key,)).fetchone()
-        return self._row(row) if row else None
+            return self._row(row) if row else None
 
     def enqueue(self, paper: dict, options: dict) -> bool:
         """Create a job for a paper unless one already exists. Returns True when created."""
@@ -187,6 +226,7 @@ class Store:
 
     def remove(self, key: str) -> None:
         with self.lock, self.db:
+            self.db.execute("DELETE FROM mineru_parts WHERE job_key=?", (key,))
             self.db.execute("DELETE FROM jobs WHERE key=?", (key,))
 
     def selected(self, key: str) -> bool:

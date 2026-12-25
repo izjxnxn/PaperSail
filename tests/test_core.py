@@ -9,19 +9,28 @@ import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from unittest import mock
+from concurrent.futures import wait
 from urllib.parse import parse_qs, urlparse
 
-from zotero_mineru import engine as engine_module
+from pypdf import PdfReader, PdfWriter
 from zotero_mineru.clients import MinerUClient, ServiceError, ZoteroClient, safe_message
 from zotero_mineru.config import Config
 from zotero_mineru.engine import Engine, choose_pdf
 from zotero_mineru.markdown import (embed_images, fallback_base, join_parts, markdown_filename, markdown_from_zip,
-                                    page_ranges, valid_filename)
+                                    valid_filename)
 from zotero_mineru.store import ACTIVE, Store
 
 PNG = b"\x89PNG\r\n\x1a\nfake-image"
-PDF = b"%PDF-1.7\n" + b"0" * 2048
+def real_pdf(count=1):
+    writer = PdfWriter()
+    for i in range(count):
+        writer.add_blank_page(width=100 + i, height=100)
+    stream = io.BytesIO()
+    writer.write(stream)
+    return stream.getvalue()
+
+
+PDF = real_pdf()
 
 
 def archive_bytes(text="# 原始正文\n\n![](images/a.png)\n\n$x^2$\n", folder=""):
@@ -243,10 +252,19 @@ class Harness:
         for key in keys:
             self.store.set_selected(key, True)
 
+    def settle(self):
+        if self.engine.uploads:
+            _, pending = wait([f for f, _ in self.engine.uploads.values()], timeout=15)
+            if pending:
+                raise AssertionError("upload workers did not finish")
+            self.engine._collect()
+
     def drain(self, rounds=200):
         for _ in range(rounds):
             self.engine.process_one()
+            self.settle()
             self.engine._maybe_finish()
+            self.engine.poll_due.clear()  # Advance the batch clock along with the job clock.
             with self.store.db:
                 self.store.db.execute("UPDATE jobs SET next_try=0")
             permitted = self.engine.allowed | self.engine.manual
@@ -257,6 +275,7 @@ class Harness:
         return {r["key"]: r for kind, data in self.events if kind == "rows" for r in data["rows"]}
 
     def close(self):
+        self.engine.close()
         self.store.close()
         self.server.shutdown()
         self.server.server_close()
@@ -296,9 +315,8 @@ class MarkdownTests(unittest.TestCase):
         self.assertTrue(len(markdown_filename("x" * 400)) <= 183)
 
     def test_page_ranges(self):
-        self.assertEqual(page_ranges(None), [""])
-        self.assertEqual(page_ranges(200), [""])
-        self.assertEqual(page_ranges(450), ["1-200", "201-400", "401-450"])
+        from zotero_mineru.pdf_splitter import MAX_PAGES, SPLIT_PAGES
+        self.assertEqual((MAX_PAGES, SPLIT_PAGES), (200, 160))
 
     def test_choose_original_over_translation(self):
         paper = {"url": "", "pdfs": [
@@ -393,7 +411,8 @@ class EngineFlowTests(unittest.TestCase):
         self.assertEqual(rows["PARENT02"]["status"], "已有 Markdown")
         self.assertEqual(rows["PARENT04"]["status"], "暂无 PDF")
         self.assertEqual(rows["PARENT01"]["status"], "已完成")
-        self.assertEqual(len(h.state["batches"]), 2)
+        self.assertEqual(len(h.state["batches"]), 1)
+        self.assertEqual(len(h.state["batches"]["1"]["files"]), 2)
         self.assertIn(original.read_bytes(), h.state["uploads"])
         self.assertNotIn(PDF + b"translated", h.state["uploads"])
         self.assertEqual(set(h.state["upload_content_types"]), {None})
@@ -413,7 +432,7 @@ class EngineFlowTests(unittest.TestCase):
         # A later scan sees the Markdown attachments and never submits again.
         h.engine.scan(enqueue=True)
         h.drain()
-        self.assertEqual(len(h.state["batches"]), 2)
+        self.assertEqual(len(h.state["batches"]), 1)
         self.assertEqual(h.rows()["PARENT01"]["status"], "已完成")
 
     def test_switch_turns_off_after_batch_and_new_papers_wait(self):
@@ -426,13 +445,13 @@ class EngineFlowTests(unittest.TestCase):
         h.engine.handle("start", None)
         self.assertTrue(h.engine.watching)
         h.state["fail_attach"] = 0
-        original = h.engine.mineru.submit
+        original = h.engine.mineru.upload
 
-        def submit(parts, options):
-            if parts[0]["name"].startswith("PARENT02"):
+        def upload(url, path):
+            if path.name == "b.pdf":
                 raise ServiceError("MinerU（-60005）：文件超过 200 MB")
-            return original(parts, options)
-        h.engine.mineru.submit = submit
+            return original(url, path)
+        h.engine.mineru.upload = upload
         h.drain()
         self.assertFalse(h.engine.watching, "switch turns itself off once the batch has finished")
         done = [d for kind, d in h.events if kind == "batch_done"]
@@ -551,17 +570,20 @@ class EngineFlowTests(unittest.TestCase):
     def test_long_pdf_split_and_merged(self):
         h = self.harness()
         h.paper("PARENT01", "Thesis")
-        h.pdf("PDFKEY01", "PARENT01", "thesis.pdf")
+        source = h.pdf("PDFKEY01", "PARENT01", "thesis.pdf", content=real_pdf(450))
+        before = source.read_bytes()
         h.select("PARENT01")
-        with mock.patch.object(engine_module, "page_count", return_value=450):
-            h.engine.handle("start", None)
-            h.drain()
+        h.engine.handle("start", None)
+        h.drain()
         files = h.state["batches"]["1"]["files"]
-        self.assertEqual([f["page_ranges"] for f in files], ["1-200", "201-400", "401-450"])
-        self.assertEqual(len(h.state["uploads"]), 3)
+        self.assertTrue(all("page_ranges" not in f for f in files))
+        pages = [PdfReader(io.BytesIO(data)).pages for data in h.state["uploads"]]
+        self.assertEqual([len(p) for p in pages], [160, 160, 130])
+        self.assertEqual([int(p.mediabox.width) for group in pages for p in group], list(range(100, 550)))
+        self.assertEqual(source.read_bytes(), before)
         text = next((self.root / "storage").glob("MDRES*/*.md")).read_text(encoding="utf-8")
-        self.assertLess(text.index("第 1-200 页"), text.index("第 201-400 页"))
-        self.assertLess(text.index("第 201-400 页"), text.index("第 401-450 页"))
+        self.assertLess(text.index("第 1-160 页"), text.index("第 161-320 页"))
+        self.assertLess(text.index("第 161-320 页"), text.index("第 321-450 页"))
 
     def test_link_mode_and_existing_markdown_race(self):
         h = self.harness(storage_mode="link")
@@ -680,7 +702,7 @@ class EngineFlowTests(unittest.TestCase):
         h.engine.handle("start", None)
         h.drain()
         job = h.store.job("PARENT01")
-        self.assertEqual((job["stage"], job["resume_stage"]), ("failed", "queued"))
+        self.assertEqual((job["stage"], job["resume_stage"]), ("failed", "upload"))
         h.state["cloud_failure"] = False
         h.state["token"] = "other"
         h.engine.handle("retry", ("jobs", ["PARENT01"]))

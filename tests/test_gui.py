@@ -606,6 +606,25 @@ class CheckboxTests(unittest.TestCase):
                     APP.sendEvent(field, event)
                 self.assertEqual(changes, [])
 
+    def test_mineru_limit_and_expiry_dialog(self):
+        w = self.window
+        control = w.mineru_concurrency
+        self.assertEqual((control.minimum(), control.value(), control.maximum()), (1, 20, 50))
+        control.setValue(72)
+        self.assertTrue(w.save_settings())
+        self.assertEqual(Config(self.root / "app").data["mineru_concurrency"], 50)
+        w.handle_event("mineru_auth", ("A0211", "API Token 已过期"))
+        self.assertFalse(w.mineru_warning.isHidden())
+        box = w._token_dialog
+        self.assertIn("已过期", box.windowTitle())
+        with mock.patch("zotero_mineru.gui.QDesktopServices.openUrl") as launch:
+            next(b for b in box.buttons() if "官网" in b.text()).click()
+            self.assertEqual(launch.call_args.args[0].toString(), "https://mineru.net/apiManage/token")
+        self.assertFalse(w.mineru_warning.isHidden())
+        w.handle_event("mineru_verified", None)
+        self.assertTrue(w.mineru_warning.isHidden())
+        self.assertEqual(w.token_state.text(), "已验证")
+
     def test_scroll_settings_and_select_explicitly(self):
         w = self.window
         w.tabs.setCurrentWidget(w.settings_page)

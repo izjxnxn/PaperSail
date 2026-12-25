@@ -3,7 +3,8 @@ from __future__ import annotations
 import html
 import ipaddress
 import re
-import uuid
+import time
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from urllib.request import url2pathname
@@ -22,11 +23,29 @@ BILINGUAL_PREFIX, MONO_PREFIX = "双语_", "译文_"
 
 
 class ServiceError(Exception):
-    def __init__(self, message: str, *, retryable: bool = False, auth: bool = False, resume_stage: str | None = None):
+    def __init__(self, message: str, *, retryable: bool = False, auth: bool = False,
+                 resume_stage: str | None = None, code: str = "", delay: float = 0):
         super().__init__(message)
         self.retryable = retryable
         self.auth = auth
         self.resume_stage = resume_stage
+        self.code, self.delay = code, delay
+
+
+def retry_after(response):
+    value = response.headers.get("Retry-After", "")
+    if value.isdecimal():
+        return int(value)
+    try:
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time()) if value else 0
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+BATCH_LIMIT = 50
+UPLOAD_TTL = 24 * 3600
+MINERU_LANGUAGES = frozenset("ch ch_server en japan korean chinese_cht ta te ka el th latin arabic "
+                             "cyrillic east_slavic devanagari".split())
 
 
 def safe_message(message: str, token: str = "") -> str:
@@ -294,7 +313,7 @@ class MinerUClient:
         if not address.is_global:
             raise ServiceError("解析服务返回了本地网络地址，已阻止访问。")
 
-    def api(self, method: str, path: str, payload: dict | None = None, *, probe: bool = False) -> dict:
+    def api(self, method: str, path: str, payload: dict | None = None) -> dict:
         if not self.token:
             raise ServiceError("请填写并保存 MinerU API Token。", auth=True)
         try:
@@ -302,70 +321,111 @@ class MinerUClient:
                 headers={"Authorization": "Bearer " + self.token}, timeout=(15, 60), allow_redirects=False)
         except requests.RequestException:
             raise ServiceError("MinerU 网络连接失败，稍后自动重试。", retryable=True) from None
-        if response.status_code in (401, 403):
-            raise ServiceError("MinerU Token 被拒绝或已经过期，请在设置中更新 Token。", auth=True)
-        if not response.ok:
-            raise ServiceError(f"MinerU 返回 HTTP {response.status_code}。",
-                               retryable=response.status_code == 429 or response.status_code >= 500)
         try:
             body = response.json()
         except ValueError:
-            raise ServiceError("MinerU 返回非 JSON 数据，稍后重试。", retryable=True) from None
-        code = str(body.get("code"))
-        if code in ("A0202", "A0211"):
-            raise ServiceError("MinerU Token 错误或已过期，请在设置中更新 Token。", auth=True)
-        if probe and code in ("-60012", "-60013"):
-            return {"probe": True}
-        if code != "0":
-            message = safe_message(body.get("msg", "未知错误"), self.token)
-            hints = {"-60005": "文件超过 200 MB", "-60006": "文件超过 200 页", "-60018": "今日解析任务数已达上限",
-                     "-60009": "提交队列已满", "-60007": "模型服务暂时不可用"}
-            if code in hints:
-                message = hints[code] + "（" + message + "）"
-            raise ServiceError(f"MinerU（{code}）：{message}",
+            body = None
+        code = str(body.get("code")) if isinstance(body, dict) else ""
+        if code == "A0211":
+            raise ServiceError("MinerU API Token 已过期，请前往官网创建新 Token 并在设置中替换。",
+                               code=code, auth=True)
+        if code == "A0202":
+            raise ServiceError("MinerU API Token 错误，请检查内容或在官网重新创建。", code=code, auth=True)
+        if code in ("-60012", "-60013"):
+            hint = "找不到原任务，请核对批次。" if code == "-60012" else "无权访问原批次，请使用原账号的 Token。"
+            raise ServiceError(hint, code=code)
+        if code == "-60018":
+            raise ServiceError("MinerU（-60018）今日解析任务数已达上限，请明日继续。", code=code)
+        if response.status_code in (401, 403):
+            raise ServiceError("MinerU 接口认证被拒绝，请检查 Token 和账号权限。", auth=True)
+        if response.status_code == 429 or response.status_code >= 500:
+            raise ServiceError(f"MinerU 返回 HTTP {response.status_code}。", code=str(response.status_code),
+                               retryable=True, delay=retry_after(response))
+        if not isinstance(body, dict):
+            raise ServiceError("MinerU 返回非 JSON 数据。", retryable=response.ok)
+        if code != "0" or response.status_code != 200:
+            hints = {"-60005": "文件超过 200 MB", "-60006": "文件超过 200 页",
+                     "-60009": "提交队列已满", "-60007": "模型服务暂时不可用",
+                     "-60003": "请检查 PDF 是否损坏", "-60004": "文件为空",
+                     "-60011": "未获取到已上传的文件，请核对上传状态"}
+            message = safe_message(body.get("msg", ""), self.token)
+            raise ServiceError(f"MinerU（{code}，HTTP {response.status_code}）：{hints.get(code, '请求失败')} {message}",
                                retryable=code in ("-10001", "-60001", "-60007", "-60009"),
-                               resume_stage="queued" if code in ("-60012", "-60013") else None)
-        return body.get("data") or {}
+                               code=code, delay=retry_after(response))
+        if not isinstance(body.get("data"), dict):
+            raise ServiceError("MinerU 返回的任务数据不完整。")
+        return body["data"]
 
-    def probe(self) -> str:
-        self.api("GET", "/api/v4/extract-results/batch/" + str(uuid.uuid4()), probe=True)
-        return "MinerU 接口可达，Token 有效。（未提交任何 PDF；额度以实际解析结果为准）"
+    def probe(self, batch_id="") -> str:
+        if not self.token:
+            raise ServiceError("请填写 MinerU API Token。", auth=True)
+        if batch_id:
+            self.results(batch_id)
+            return "已验证 Token 可访问原批次，未提交 PDF。"
+        # v4 has no standalone token probe. Never send credentials to a web page.
+        try:
+            with requests.get(self.base + "/apiManage/docs", timeout=(10, 15), allow_redirects=False,
+                              stream=True) as response:
+                response.raise_for_status()
+        except requests.RequestException:
+            raise ServiceError("暂时无法连接 MinerU 文档页面，Token 尚未验证。") from None
+        return "可连接 MinerU 网站。无可核对的历史批次，Token 尚未验证，首次提交时确认。"
 
     def submit(self, parts: list[dict], options: dict) -> tuple[str, list[str]]:
-        """parts: [{"name", "data_id", "page_ranges"}]; one upload URL is returned per part."""
-        files = []
+        if not 1 <= len(parts) <= BATCH_LIMIT:
+            raise ServiceError("每批应包含 1～50 个 PDF 文件。")
+        if options.get("model", "vlm") not in ("vlm", "pipeline") or options.get("language", "ch") not in MINERU_LANGUAGES:
+            raise ServiceError("不支持的 PDF 解析模型或语言。")
+        files, ids = [], set()
         for part in parts:
-            entry = {"name": part["name"], "data_id": part["data_id"], "is_ocr": bool(options.get("ocr"))}
-            if part.get("page_ranges"):
-                entry["page_ranges"] = part["page_ranges"]
-            files.append(entry)
+            ident = part["data_id"]
+            if (not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", ident) or ident in ids
+                    or not part["name"].lower().endswith(".pdf")):
+                raise ServiceError("文件标识或 PDF 文件名无效。")
+            ids.add(ident)
+            files.append({"name": part["name"], "data_id": ident, "is_ocr": bool(options.get("ocr"))})
         payload = {"files": files, "model_version": options.get("model", "vlm"),
                    "enable_formula": bool(options.get("formula", True)), "enable_table": bool(options.get("table", True)),
                    "language": options.get("language", "ch")}
         data = self.api("POST", "/api/v4/file-urls/batch", payload)
         urls = data.get("file_urls") or []
-        if not data.get("batch_id") or len(urls) != len(parts):
+        if (not isinstance(data.get("batch_id"), str) or not re.fullmatch(r"[\w.-]+", data["batch_id"])
+                or not isinstance(urls, list) or len(urls) != len(parts)
+                or not all(isinstance(url, str) for url in urls) or len(set(urls)) != len(urls)):
             raise ServiceError("MinerU 未返回有效的任务编号和上传地址。", retryable=True)
         for url in urls:
             self._validate_url(url)
         return data["batch_id"], urls
 
     def results(self, batch_id: str) -> dict[str, dict]:
-        rows = self.api("GET", "/api/v4/extract-results/batch/" + batch_id).get("extract_result") or []
-        return {row.get("data_id", ""): row for row in rows}
+        if not re.fullmatch(r"[\w.-]+", batch_id):
+            raise ServiceError("MinerU 批次编号无效。")
+        data = self.api("GET", "/api/v4/extract-results/batch/" + batch_id)
+        rows = data.get("extract_result")
+        if data.get("batch_id", batch_id) != batch_id or not isinstance(rows, list):
+            raise ServiceError("MinerU 结果批次不一致或缺少任务列表。")
+        results = {}
+        for row in rows:
+            ident = row.get("data_id") if isinstance(row, dict) else None
+            if not isinstance(ident, str) or not ident or ident in results:
+                raise ServiceError("MinerU 结果标识重复或缺失，已停止分配结果。")
+            results[ident] = row
+        return results
 
     def upload(self, url: str, path: Path) -> None:
         self._validate_url(url)
         try:
             with path.open("rb") as stream:
                 # The signed URL rejects an explicit Content-Type header.
-                response = self.session.put(url, data=stream, timeout=(15, 600), allow_redirects=False)
+                # One independent connection per PUT. Do not share the engine's Session across threads.
+                response = requests.put(url, data=stream, timeout=(15, 600), allow_redirects=False)
         except requests.RequestException:
-            raise ServiceError("PDF 上传连接中断，稍后自动重试。", retryable=True) from None
+            raise ServiceError("PDF 上传结果未知，将先查询云端状态。", retryable=True, code="uncertain") from None
         if response.status_code not in (200, 201, 204):
-            raise ServiceError(f"PDF 上传失败（HTTP {response.status_code}）。",
+            code = "signed-url" if response.status_code in (401, 403, 404) else str(response.status_code)
+            raise ServiceError(f"PDF 上传失败（HTTP {response.status_code}）。", code=code,
                                retryable=response.status_code >= 500 or response.status_code == 429,
-                               resume_stage="queued" if response.status_code in (401, 403, 404) else None)
+                               delay=retry_after(response))
 
     def download(self, url: str, path: Path, cancelled=lambda: False) -> None:
         temporary = path.with_name(path.name + ".part")
@@ -381,7 +441,8 @@ class MinerUClient:
                 if not response.ok:
                     response.close()
                     raise ServiceError(f"结果下载失败（HTTP {response.status_code}）。",
-                                       retryable=response.status_code >= 500 or response.status_code == 429,
+                                       code=str(response.status_code), delay=retry_after(response),
+                                       retryable=response.status_code >= 500 or response.status_code in (401, 403, 404, 429),
                                        resume_stage="parsing" if response.status_code in (401, 403, 404) else None)
                 total = 0
                 path.parent.mkdir(parents=True, exist_ok=True)

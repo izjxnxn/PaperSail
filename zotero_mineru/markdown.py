@@ -15,8 +15,6 @@ from urllib.parse import unquote
 
 from .clients import ServiceError
 
-MAX_PDF_BYTES = 200 * 1024 * 1024
-MAX_PAGES_PER_TASK = 200
 IMAGE_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
     ".webp": "image/webp", ".bmp": "image/bmp", ".svg": "image/svg+xml", ".avif": "image/avif",
@@ -28,12 +26,10 @@ HTML_IMAGE = re.compile(r"(?P<head><img\b[^>]*?\bsrc\s*=\s*)(?P<quote>[\"']?)"
 
 
 def check_pdf(path: Path) -> tuple[int, int]:
-    """Return (size, mtime_ns) of a readable PDF within MinerU's limits."""
+    """Check source identity and stability. Size and page limits apply to physical uploads."""
     stat = path.stat()
     if stat.st_size == 0:
         raise ServiceError("PDF 文件为空。")
-    if stat.st_size > MAX_PDF_BYTES:
-        raise ServiceError("PDF 超过 MinerU 单文件 200 MB 上限。")
     with path.open("rb") as stream:
         if b"%PDF-" not in stream.read(1024):
             raise ServiceError("附件内容不是有效的 PDF 文件。")
@@ -54,13 +50,6 @@ def page_count(path: Path) -> int | None:
         # Encrypted or damaged files are left to MinerU, which reports its own error.
         return None
 
-
-def page_ranges(pages: int | None) -> list[str]:
-    """Split long documents into MinerU-sized page ranges; an empty string means the whole file."""
-    if not pages or pages <= MAX_PAGES_PER_TASK:
-        return [""]
-    return [f"{start}-{min(start + MAX_PAGES_PER_TASK - 1, pages)}"
-            for start in range(1, pages + 1, MAX_PAGES_PER_TASK)]
 
 
 def valid_filename(value: str) -> str:
