@@ -9,6 +9,13 @@
 | requests | HTTP 请求 | [Requests Apache 2.0](https://github.com/psf/requests/blob/main/LICENSE) |
 | pypdf | 读取 PDF 页数（超过 200 页时分段解析） | [BSD-3-Clause](https://github.com/py-pdf/pypdf/blob/main/LICENSE) |
 | PyInstaller | EXE 打包 | [GPL 及启动器例外](https://pyinstaller.org/en/stable/license.html) |
+| [PyMuPDF](https://github.com/pymupdf/PyMuPDF) 1.28.2 / MuPDF | 主程序中的原页预览、区域裁取、PDF 排版与链接恢复 | [AGPL-3.0 或 Artifex 商业许可](https://github.com/pymupdf/PyMuPDF/blob/main/COPYING) |
+| [python-docx](https://github.com/python-openxml/python-docx) 1.2.0 | Word 正文、插图和表格 | MIT |
+| [lxml](https://github.com/lxml/lxml) 6.2.1、[typing-extensions](https://github.com/python/typing_extensions) 4.16.0 | 文档 XML 及类型支持 | BSD-3-Clause、PSF |
+| [latex2mathml](https://github.com/roniemartinez/latex2mathml) 3.81.1、[mathml2omml](https://github.com/amedama41/mathml2omml) 0.0.2 | HTML MathML 与 Word 原生数学对象 | MIT |
+| [ZiaMath](https://github.com/cdelker/ziamath) 0.13、[ZiaFont](https://github.com/cdelker/ziafont) 0.11 | PDF 行内公式渲染 | MIT |
+| [STIX Two Math](https://github.com/stipub/stixfonts) | ZiaMath 内含的数学字体 | SIL Open Font License 1.1 |
+| [DejaVu Sans](https://github.com/dejavu-fonts/dejavu-fonts) | ZiaFont 内含的字体 | 见 `licenses/DejaVu-LICENSE.txt` |
 
 翻译引擎 `BabelDocWorker` 是单独的程序（主程序只通过命令行和 JSON 文件调用它），打包了下列组件：
 

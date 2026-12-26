@@ -137,6 +137,8 @@ def failure(code, detail):
             or re.search(r"(?:exceed\w*|too large|too long|beyond|overflows?).{0,80}context (?:window|length)"
                          r"|context (?:window|length).{0,80}(?:exceed\w*|full|too (?:long|large|small)|requested)", msg)):
         raise ContextTooLong("Agent 的上下文不足。")
+    if "too many requests" in msg:
+        raise ServiceError("Agent 请求过于频繁，服务端已限流，请稍后再试。")
     if any(s in msg for s in ("rate_limit", "usage limit", "quota", "额度不足", "429 too many")):
         raise ServiceError("Agent 额度不足或调用受限，请检查账号用量。")
     if any(s in msg for s in ("unauthorized", "login required", "not logged", "sign in", "api key",

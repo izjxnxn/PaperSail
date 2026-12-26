@@ -15,7 +15,7 @@ from PySide6.QtCore import QObject, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
-    QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QScrollArea,
+    QFrame, QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu, QScrollArea,
     QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter, QSystemTrayIcon,
     QStackedWidget, QTabWidget, QTextBrowser, QTextEdit,
     QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -39,7 +39,7 @@ from .review import OUTPUT, ReviewDialog, missing_items
 from . import resources, engine_updates
 from .store import ACTIVE, Store
 from .summarizer import Summarizer
-from .translation import (GLOSSARY, NO_ENGINE, TOKENS_PER_PAGE, Translator, engine_command,
+from .translation import (GLOSSARY, NO_ENGINE, TOKENS_PER_PAGE, Translator, engine_command, selected_pages,
                           translation_model, translation_display)
 
 
@@ -118,7 +118,8 @@ AI 助手可以先查索引、再读总结卡片、最后只读真正相关论�
 <li>在 <b>设置 → 双语翻译</b> 中可单独选择翻译用的模型、API 请求并发数、中文字体、
 参考文献是否翻译，以及术语表（每行“英文,中文”）。</li>
 <li>每篇生成后会自动检查：字体缺字、无法识别的字符和疑似没有翻译的页面；有问题时“双语 PDF”一栏显示“需检查”和具体页码。</li>
-<li>暂不支持没有文字层的扫描版 PDF。重试时可复用已缓存的译文。使用 Agent 会分批调用命令行，可能消耗大量额度。</li>
+<li>扫描件请打开「译审与导出 → 解析原文 → 扫描件识别」，经确认后上传 MinerU。常规双语 PDF 任务仍要求 PDF 有文字层。</li>
+<li>右键论文主行或用文献列表的操作菜单进入「译审与导出」。单段或按页重译走翻译 API。编辑后可离线排版为 HTML、Word、中文或双语 PDF、Markdown、TXT 和 JSON。</li>
 </ul>
 <h3>研究综述与新文献追踪</h3>
 <ul>
@@ -457,6 +458,7 @@ class Window(QMainWindow):
         actions.addAction(icon("stop"), "停止翻译", lambda: self.translator.command("cancel"))
         actions.addSeparator()
         actions.addAction(icon("file"), "打开 Markdown", self.open_markdown)
+        actions.addAction(icon("translate"), "译审与导出 · 打开本地 PDF…", lambda: self.open_studio())
         actions.addAction(icon("export"), "在 Zotero 中显示", self.show_in_zotero)
         self.delete_action = actions.addAction(icon("trash", "#b4453b"), "删除选中项…", self.delete_selected)
         self.more.setMenu(actions)
@@ -1055,11 +1057,13 @@ class Window(QMainWindow):
         form.addRow(self.translate_terms)
         self.translate_mono = Switch("同时生成只有译文的 PDF（译文_作者_论文名称.pdf，也加入论文条目）")
         form.addRow(self.translate_mono)
+        self.translate_tables = Switch("翻译简单表格的文字单元格，保留数值、公式及复杂表格")
+        form.addRow(self.translate_tables)
         glossary = QPushButton("编辑术语表…")
         glossary.clicked.connect(self.edit_glossary)
         glossary_row = QHBoxLayout()
         glossary_row.addWidget(glossary)
-        glossary_row.addWidget(QLabel("每行“英文,中文”，例如 phase-field,相场；保存后对之后的翻译生效"))
+        glossary_row.addWidget(QLabel("支持搜索与 CSV 导入导出，保存后对新翻译和重译生效"))
         glossary_row.addStretch()
         form.addRow("术语表", glossary_row)
         check = QPushButton("检查翻译引擎")
@@ -1077,7 +1081,8 @@ class Window(QMainWindow):
         engine_row.addWidget(self.translate_engine_label, 1)
         form.addRow("翻译引擎", engine_row)
         hint = QLabel("勾选论文后点“双语 PDF”。BabelDOC 在本机识别版面，将段落文字交给所选模型翻译，可能消耗额度。"
-                      "结果为 双语_作者_论文名称.pdf，每页左边译文、右边原文。请对照原文核查公式和图表标签。扫描版 PDF 暂不支持。")
+                      "结果为 双语_作者_论文名称.pdf，每页左边译文、右边原文。请对照原文核查公式和图表标签。"
+                      "扫描版 PDF 请用「译审与导出 → 解析原文 → 扫描件识别」。")
         hint.setWordWrap(True)
         hint.setObjectName("muted")
         form.addRow(hint)
@@ -1091,13 +1096,8 @@ class Window(QMainWindow):
         self.translate_model.setCurrentText(current if self.translate_provider.currentData() else "")
 
     def edit_glossary(self):
-        path = self.config.home / GLOSSARY
-        try:
-            if not path.exists():
-                path.write_text("source,target\n", encoding="utf-8-sig")  # BOM: Excel opens Chinese correctly
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-        except OSError as error:
-            self.statusBar().showMessage(str(error), 10000)
+        from .studio_ui import Glossary
+        Glossary(self.config.home / GLOSSARY,self).exec()
 
     def check_translator(self):
         if not engine_command():
@@ -1179,14 +1179,14 @@ class Window(QMainWindow):
         self._engine_installer = threading.Thread(target=run, name="translation-engine-installer", daemon=True)
         self._engine_installer.start()
 
-    def generate_translations(self):
-        if not self.checked_rows() and self.selected_collections():
+    def generate_translations(self, checked=False, *, preview=None):
+        if preview is None and not self.checked_rows() and self.selected_collections():
             self._request_review("translation")
             return
         if self._engine_installer and self._engine_installer.is_alive():
             self.statusBar().showMessage("正在切换翻译引擎，请稍候。", 10000)
             return
-        rows = [r for r in self.checked_rows() if r.get("original_pdf") and not r.get("translations")
+        rows = [r for r in ([preview] if preview else self.checked_rows()) if r.get("original_pdf") and not r.get("translations")
                 and r.get("translation_status", "未翻译") == "未翻译"]
         if not rows:
             QMessageBox.information(self, "生成双语 PDF", "请先在列表前面的方框中勾选有原文 PDF、还没有双语 PDF 的论文。")
@@ -1202,21 +1202,64 @@ class Window(QMainWindow):
         if not engine_command():
             QMessageBox.warning(self, "生成双语 PDF", NO_ENGINE)
             return
-        if 0 < self.engine.bridge_info.get("protocol", 0) < BRIDGE_TRANSLATION_PROTOCOL:
+        if not preview and 0 < self.engine.bridge_info.get("protocol", 0) < BRIDGE_TRANSLATION_PROTOCOL:
             self.offer_plugin_update(self.engine.bridge_info.get("version") or "旧", "把双语 PDF 加入论文条目", "2.3",
                                      PLUGIN_FOR_TRANSLATION)
         pages = 0
         for row in rows:
             path = file_url_to_path(row.get("pdf_href", ""))
             pages += (page_count(path) or 0) if path and path.is_file() else 0
+        action = "（每页左边译文、右边原文），作为附件加入论文条目。"
+        if preview:
+            if not pages:
+                QMessageBox.warning(self, "指定页翻译", "无法读取原文页数，请确认 PDF 已下载到本机且无打开密码。")
+                return
+            value, accepted = QInputDialog.getText(self, "指定页翻译",
+                f"{preview['pdf_name']}（{pages or '未知'} 页）\n输入 PDF 页码，如 1,3-5。仅导出所选页，按原顺序排列。")
+            if not accepted:
+                return
+            try:
+                chosen = selected_pages(value, pages)
+            except ServiceError as error:
+                QMessageBox.warning(self, "指定页翻译", str(error))
+                return
+            pages = len(chosen)
+            action = f"。仅翻译第 {value} 页，保存到 {self.config.data['output_root']}，不挂载为全文。"
+        names = "\n".join(f"{r.get('pdf_name','')}  {r.get('pdf_key','')}" for r in rows[:6])
         answer = QMessageBox.question(self, "生成双语 PDF",
             f"将用 {translation_display(self.config.data)} 把 {len(rows)} 篇论文（约 {pages} 页）翻译为保留排版的双语对照 PDF"
-            "（每页左边译文、右边原文），作为附件加入论文条目。\n\n"
+            + action + "\n" + names + (" 等" if len(rows) > 6 else "") + "\n\n"
             + (self._agent_notice("translate", include_name=False) if self.translate_agent.currentData() else
                f"粗略估计每页约 {TOKENS_PER_PAGE} tokens，共约 {pages * TOKENS_PER_PAGE / 10000:.1f} 万 tokens，费用按服务商计费；"
                "版面识别和排版在本机完成，只有段落文字发给大模型。") + "确定开始吗？")
         if answer == QMessageBox.StandardButton.Yes:
-            self.translator.command("enqueue", [(r["key"], r["title"]) for r in rows])
+            if preview:
+                self.translator.command("pages", [(preview["key"], preview["title"], preview["pdf_key"], value)])
+            else:
+                self.translator.command("enqueue", [(r["key"], r["title"]) for r in rows],
+                                        sources={r["key"]: r["pdf_key"] for r in rows})
+
+    def show_quality(self, key):
+        meta = self.store.translation_meta(key)
+        info = meta.get("quality", {})
+        if not info:
+            QMessageBox.information(self, "翻译质量检查", "没有新版质量报告，请使用 2.9.1 引擎生成译文。")
+            return
+        lines = [f"来源附件  {meta.get('source_key', '')}", *info["summary"], "", *meta.get("warnings", [])]
+        if meta.get("preview"):
+            lines += ["", "原文页码  " + meta.get("page_range", ""), "试译文件  " + meta["preview"]]
+        box = QMessageBox(self)
+        box.setWindowTitle("翻译质量检查")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText("\n".join(lines[:14]))
+        box.setDetailedText("\n".join(lines + ["", *info.get("details", [])]))
+        button = None
+        if meta.get("preview") and Path(meta["preview"]).is_file():
+            button = box.addButton("打开试译 PDF", QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if button and box.clickedButton() == button:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(meta["preview"]))
 
     def _stash_llm(self):
         provider = self._llm_current
@@ -1406,6 +1449,7 @@ class Window(QMainWindow):
         self.translate_refs.setCurrentIndex(1 if d["translate_keep_refs"] else 0)
         self.translate_terms.setChecked(d["translate_auto_terms"])
         self.translate_mono.setChecked(d["translate_mono"])
+        self.translate_tables.setChecked(d.get("translate_tables", False))
         for task in ("summary", "translate"):
             combo = getattr(self, task + "_agent")
             combo.setCurrentIndex(combo.findData(d[task + "_agent"]))
@@ -1489,7 +1533,8 @@ class Window(QMainWindow):
                 "translate_model": self.translate_model.currentText().strip() if self.translate_provider.currentData() else "",
                 "translate_qps": self.translate_qps.value(), "translate_font": self.translate_font.currentData(),
                 "translate_keep_refs": self.translate_refs.currentData() == "keep",
-                "translate_auto_terms": self.translate_terms.isChecked(), "translate_mono": self.translate_mono.isChecked()})
+                "translate_auto_terms": self.translate_terms.isChecked(), "translate_mono": self.translate_mono.isChecked(),
+                "translate_tables": self.translate_tables.isChecked()})
             self.config.data.update({
                 "theme": self.theme.currentData(),
                 "check_updates": self.updates.auto.isChecked(), "download_updates": self.updates.fetch.isChecked(),
@@ -1789,7 +1834,8 @@ class Window(QMainWindow):
             else:
                 if dialog.direct:
                     worker = self.summarizer if kind == "summary" else self.translator
-                    worker.command("enqueue", [(r["key"], r["title"]) for r in dialog.direct])
+                    options = {"sources": {r["key"]: r["pdf_key"] for r in dialog.direct}} if kind == "translation" else {}
+                    worker.command("enqueue", [(r["key"], r["title"]) for r in dialog.direct], **options)
                 if dialog.first:
                     self.engine.command("start_review", ([r["key"] for r in dialog.first], True))
         finally:
@@ -1949,6 +1995,27 @@ class Window(QMainWindow):
         else:
             self.open_markdown()
 
+    def open_studio(self, paper=None):
+        from .studio_ui import Studio
+        try:
+            if paper:
+                client=ZoteroClient(self.config.data["zotero_port"],self.config.pairing["token"])
+                key=paper["pdf_key"]
+                data=client.item(key)["data"]
+                if (data.get("deleted") or data.get("contentType")!="application/pdf"
+                        or (data.get("parentItem") or key)!=paper["key"]
+                        or self.store.get_value("pdf:"+paper["key"]) not in (key,"",None)):
+                    raise ServiceError("原文附件已变化，请刷新文献列表。")
+                path=client.file_path(key,paper.get("pdf_href",""))
+            else:
+                name,_=QFileDialog.getOpenFileName(self,"选择论文原文","","PDF (*.pdf)")
+                if not name:
+                    return
+                path=Path(name)
+            Studio(self.config,path,self).exec()
+        except Exception as error:
+            QMessageBox.warning(self,"译审与导出",str(error))
+
     def item_menu(self, position):
         item = self.table.indexAt(position).siblingAtColumn(0)
         if not item.isValid():
@@ -1960,7 +2027,7 @@ class Window(QMainWindow):
             menu.addAction("打开", lambda: self.open_child(child))
             if child["kind"] == "pdf" and not self._preview_token:
                 key = item.parent().data(PAPER_ROLE)
-                menu.addAction("指定为转换原文", lambda: self.engine.command("source", (key, child["key"])))
+                menu.addAction("指定为转换、翻译和精读原文", lambda: self.engine.command("source", (key, child["key"])))
             menu.addAction("在 Zotero 中显示", lambda: QDesktopServices.openUrl(
                 QUrl("zotero://select/library/items/" + child["key"])))
             if not self._preview_token:
@@ -1970,6 +2037,13 @@ class Window(QMainWindow):
             menu.addAction("收起" if self.table.isExpanded(item) else "展开 PDF / Markdown / 总结 / 笔记",
                            lambda: self.table.setExpanded(item, not self.table.isExpanded(item)))
             menu.addAction("打开 Markdown", self.open_markdown)
+            paper, _ = self._current()
+            if paper and paper.get("pdf_key"):
+                menu.addAction("译审与导出…",lambda: self.open_studio(paper))
+            if paper and not paper.get("standalone") and not self._preview_token:
+                if paper.get("pdf_key") and not paper.get("translations"):
+                    menu.addAction("指定页翻译并导出…", lambda: self.generate_translations(preview=paper))
+                menu.addAction("查看翻译质量报告…", lambda: self.show_quality(paper["key"]))
             menu.addAction("在 Zotero 中显示", self.show_in_zotero)
         menu.exec(self.table.viewport().mapToGlobal(position))
 
@@ -2636,6 +2710,8 @@ class Window(QMainWindow):
                                                                   PLUGIN_FOR_TRANSLATION))
         elif kind in ("summary_attached", "translation_attached"):
             self.engine.command("scan")  # list the new card / PDF under the paper and pick up its unticking
+        elif kind == "preview_ready":
+            self.statusBar().showMessage(f"指定页翻译已保存到 {data}", 20000)
         elif kind == "translate_check":
             self.translate_engine_label.setText(str(data))
             self.settings_message.setText(str(data))

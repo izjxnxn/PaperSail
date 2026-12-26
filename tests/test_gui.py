@@ -1203,11 +1203,31 @@ class CheckboxTests(unittest.TestCase):
         self.assertIn("1 篇论文", question.call_args[0][2])
         self.assertIn("左边译文、右边原文", question.call_args[0][2])
         queued = [c for c in command.call_args_list if c.args[0] == "enqueue"]
-        self.assertEqual(queued, [mock.call("enqueue", [("NOTRANS1", "Markdown and summary, not translated")])])
+        self.assertEqual(queued, [mock.call("enqueue", [("NOTRANS1", "Markdown and summary, not translated")],
+                                            sources={"NOTRANS1": "PDFNOTR1"})])
         with mock.patch("zotero_mineru.gui.engine_command", return_value=None), \
                 mock.patch.object(QMessageBox, "warning") as warning:
             self.window.generate_translations()
         self.assertIn("BabelDocWorker", warning.call_args[0][2])
+
+    def test_preview_uses_specific_pdf_and_has_no_attachment_prompt(self):
+        w = self.window
+        w.llm_key.setText("sk-test-key-123456")
+        w.translate_tables.setChecked(True)
+        paper = next(r for r in w._rows if r["key"] == "NOTRANS1")
+        with mock.patch("zotero_mineru.gui.engine_command", return_value=["engine.exe"]), \
+                mock.patch("zotero_mineru.gui.page_count",return_value=5), \
+                mock.patch("zotero_mineru.gui.QInputDialog.getText",return_value=("2,4",True)), \
+                mock.patch.object(w.translator,"command") as command, \
+                mock.patch.object(w,"offer_plugin_update") as offer, \
+                mock.patch.object(QMessageBox,"question",return_value=QMessageBox.StandardButton.Yes) as ask, \
+                mock.patch.object(QMessageBox,"warning") as warning:
+            w.generate_translations(preview=paper)
+        warning.assert_not_called()
+        offer.assert_not_called()
+        self.assertIn("约 2 页", ask.call_args.args[2])
+        command.assert_any_call("pages", [("NOTRANS1",paper["title"],"PDFNOTR1","2,4")])
+        self.assertTrue(w.config.data["translate_tables"])
 
     def test_header_toggles_all_checkable_rows(self):
         old = lambda r: r["key"].startswith("LEGACY")  # noqa: E731

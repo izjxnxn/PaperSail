@@ -83,11 +83,11 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(r.installed_worker(self.home).is_file())
 
     def feed(self, info=None, release=None, digest=None):
-        doc=dict(worker="2.9.1",babeldoc="0.9.1",min_app="2.8.8",protocol=1,sha256="a"*64,
-                 name="BabelDocWorker-2.9.1-Windows-x64.zip",size=123)
+        doc=dict(worker="2.9.2",babeldoc="0.9.1",min_app="2.8.8",protocol=1,sha256="a"*64,
+                 name="BabelDocWorker-2.9.2-Windows-x64.zip",size=123)
         doc.update(info or {})
         raw=json.dumps(doc).encode()
-        item=dict(tag_name="worker-v2.9.1",assets=[dict(name="engine.json",
+        item=dict(tag_name="worker-v2.9.2",assets=[dict(name="engine.json",
             digest=digest or ("sha256:"+hashlib.sha256(raw).hexdigest())),
             dict(name=doc["name"],size=123,digest="sha256:"+"a"*64)])
         item.update(release or {})
@@ -96,12 +96,13 @@ class EngineTests(unittest.TestCase):
 
     def test_independent_feed(self):
         pkg=self.feed()
-        self.assertEqual(pkg.worker,"2.9.1")
-        self.assertIn('/worker-v2.9.1/',pkg.url)
+        self.assertEqual(pkg.worker,"2.9.2")
+        self.assertIn('/worker-v2.9.2/',pkg.url)
         self.assertEqual(pkg.babel,"0.9.1")
 
     def test_incompatible_feed(self):
-        for opts in (dict(protocol=2),dict(min_app="3.0.0"),dict(worker="2.8.0")):
+        self.assertEqual(self.feed(dict(min_app="3.0.0")).worker,"2.9.2")
+        for opts in (dict(protocol=2),dict(min_app="3.0.1"),dict(worker="2.8.0")):
             self.assertEqual(self.feed(opts).worker, r.WORKER_VERSION)
 
     def test_skip_drafts_and_untrusted_tags(self):

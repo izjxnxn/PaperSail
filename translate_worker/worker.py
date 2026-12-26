@@ -35,8 +35,8 @@ else:
 # optional pymupdf.layout is importable; BabelDOC never uses it, so that import is made to fail as "not installed".
 sys.modules["pymupdf.layout"] = None
 
-PROMPT_VERSION = "zmt-2"
-WORKER_VERSION = "2.8.8"
+PROMPT_VERSION = "zmt-291"
+WORKER_VERSION = "2.9.1"
 STAGES = {  # BabelDOC stage names → what the user sees
     "Parse PDF and Create Intermediate Representation": "解析 PDF", "DetectScannedFile": "检查是否扫描版",
     "Parse Page Layout": "识别版面", "Parse Paragraphs": "识别段落", "Parse Formulas and Styles": "识别公式与样式",
@@ -99,6 +99,7 @@ class StatsHandler(logging.Handler):
 def make_translator(job: dict, key: str):
     from babeldoc.translator.translator import BaseTranslator
     from zotero_mineru.llm import LLMClient
+    from translate_worker.segments import SegmentReview, BATCH
 
     class LLMTranslator(BaseTranslator):
         """BabelDOC translator that sends its prompts to the user's chosen model (OpenAI-compatible or Anthropic)."""
@@ -108,6 +109,10 @@ def make_translator(job: dict, key: str):
         def __init__(self):
             super().__init__(job["lang_in"], job["lang_out"], ignore_cache=False)
             self.add_cache_impact_parameters("model", f"{job['provider']}|{job['model']}")
+            self.review = SegmentReview(job.get("divisions", []))
+            if job.get("glossary") and Path(job["glossary"]).is_file():
+                from zotero_mineru.markdown import fingerprint
+                self.add_cache_impact_parameters("glossary", fingerprint(Path(job["glossary"])))
             self.add_cache_impact_parameters("prompt", PROMPT_VERSION + ("|keep-refs" if job.get("keep_references") else ""))
             self.local = threading.local()
             self.lock = threading.Lock()
@@ -144,15 +149,28 @@ def make_translator(job: dict, key: str):
                 self.usage["output"] += used["output"]
             return text
 
+        def llm_translate(self, text, ignore_cache=False, rate_limit_params=None):
+            if text is None:
+                return None
+            call = super().llm_translate
+            return self.review.review(text, lambda value: call(value, ignore_cache, rate_limit_params))
+
         def do_llm_translate(self, text, rate_limit_params: dict = None):
             if text is None:  # BabelDOC's capability probe
                 return None
-            return translate_entries(text, self._chat, job.get("keep_references", False))
+            result = translate_entries(text, self._chat, job.get("keep_references", False))
+            if BATCH in text:
+                self.review.validate(json.loads(text.rpartition(BATCH)[2]), result, record=False)
+            elif "Now translate the following text:\n\n" in text:
+                self.review.check(text.rpartition("Now translate the following text:\n\n")[2], result, record=False)
+            return result
 
         def do_translate(self, text, rate_limit_params: dict = None):
-            return translate_entries(text, lambda part: self._chat(
+            result = translate_entries(text, lambda part: self._chat(
                 "Translate the following text. Keep every placeholder such as {v1} and every tag such as "
                 "<b>…</b> exactly as it is. Output only the translation.\n\n" + part), job.get("keep_references", False))
+            self.review.check(text, result)
+            return result
 
     return LLMTranslator()
 
@@ -385,12 +403,24 @@ def translate(job: dict, key: str) -> None:
     stats = StatsHandler()
     logging.getLogger("babeldoc").addHandler(stats)
     high_level.init()
-    translator = make_translator(job, key)
+    import pymupdf
+    from translate_worker.segments import divisions
+    from translate_worker.quality import restore_links, inspect_layout, citation_commas
+    from zotero_mineru.figure_labels import preserve_figure_labels
+    with pymupdf.open(job["input"]) as src:
+        job["divisions"] = divisions(src, job.get("source_pages"))
+        pages = len(src)
+        translator = make_translator(job, key)
+        from translate_worker.layout import tex_words
+        for page in src:
+            if not page.rotation and page.cropbox == page.mediabox:
+                list(tex_words(page, translator.review.protected))
     emit("progress", percent=0, stage="测试大模型连接")
     translator.probe()
     emit("progress", percent=0, stage="加载版面模型和字体")
     patch_fonts()
-    layout = DocLayoutModel.load_onnx()
+    from translate_worker.layout import PaperLayout
+    layout = PaperLayout(DocLayoutModel.load_onnx(), job.get("translate_tables", False), job.get("keep_references", False))
     qps = max(1, int(job.get("qps", 8)))
     set_translate_rate_limiter(qps)
     glossaries, glossary_error = [], ""
@@ -399,12 +429,12 @@ def translate(job: dict, key: str) -> None:
             glossary = Glossary.from_csv(Path(job["glossary"]), job["lang_out"])
             if glossary.entries:
                 glossaries.append(glossary)
+                translator.review.set_table_terms(glossary.entries)
         except Exception as error:  # a malformed glossary must not stop the translation
             glossary_error = f"术语表未使用（{type(error).__name__}）：第一行应为 source,target，每行一个“英文,中文”"
     output_dir, work = Path(job["output_dir"]), Path(job["work_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
-    pages = job.get("page_count") or 0
     selected = translated_pages(job["input"]) if job.get("keep_references") else None
     config = TranslationConfig(
         pages=selected,
@@ -414,7 +444,7 @@ def translate(job: dict, key: str) -> None:
         dual_translate_first=True, use_alternating_pages_dual=False,
         watermark_output_mode=WatermarkOutputMode.NoWatermark,
         qps=qps, pool_max_workers=qps, use_rich_pbar=False, report_interval=1.0,
-        split_short_lines=True, primary_font_family=job.get("font", "serif"),
+        split_short_lines=False, primary_font_family=job.get("font", "serif"),
         auto_extract_glossary=job.get("auto_terms", True), save_auto_extracted_glossary=False,
         glossaries=glossaries or None, custom_system_prompt=system_prompt(job["lang_out"], job.get("keep_references", False)),
         disable_same_text_fallback=bool(job.get("keep_references")),
@@ -454,12 +484,30 @@ def translate(job: dict, key: str) -> None:
         shutil.move(str(result.mono_pdf_path), mono_path)
         fix_text_layer(mono_path)
         mono = str(mono_path)
+    emit("progress", percent=99, stage="恢复链接和图签，检查译文")
+    labels = preserve_figure_labels(final, Path(mono) if mono else None)
+    commas = citation_commas(final, True)
+    if mono:
+        citation_commas(mono, False)
+    links = restore_links(job["input"], final)
+    numbers = job.get("source_pages") or list(range(1, pages+1))
+    translator.review.finish()
+    quality = inspect_layout(job["input"], final, layout, translator.review.audit, numbers, links, labels)
+    quality["details"].extend(translator.review.notes)
+    if commas:
+        quality["summary"].insert(2, f"清理引文附带的多余逗号 {commas} 处。")
+    if translator.review.term_hits:
+        quality["summary"].insert(3, f"按自定义术语表精确匹配 {translator.review.term_hits} 个表格文字项。")
     report = inspect(final, glyph_fonts(job["lang_out"]))
     if selected:
         translated = set(map(int, selected.split(",")))
         report["preserved_reference_pages"] = sorted(set(range(1, report["pages"] + 1)) - translated)
         report["untranslated_pages"] = [n for n in report["untranslated_pages"] if n in translated]
+    if job.get("source_pages"):
+        report["untranslated_pages"] = [numbers[i-1] for i in report["untranslated_pages"]]
     emit("done", dual=str(final), mono=mono, seconds=round(time.time() - started), model=translator.display,
+         quality=quality,
+         layout=dict(layout.counts),
          usage=translator.usage, paragraphs={"total": stats.total, "ok": stats.ok, "fallback": stats.fallback},
          glossary_error=glossary_error, last_error=translator.last_error[:200], text_fixed=text_fixed, **report)
 

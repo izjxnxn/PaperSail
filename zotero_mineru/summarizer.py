@@ -50,7 +50,7 @@ def paper_meta(item: dict, markdown: Path) -> dict:
             "markdown_name": markdown.name, "markdown_path": str(markdown)}
 
 
-def attachment_links(children: list[dict], item: dict) -> dict:
+def attachment_links(children: list[dict], item: dict, preferred="") -> dict:
     """Keys and paths of the paper's PDF and full-text Markdown, so the card can point back to both."""
     from .engine import choose_pdf
     info = {}
@@ -65,7 +65,11 @@ def attachment_links(children: list[dict], item: dict) -> dict:
                          "path": str(path or "")})
         elif markdown is None and is_markdown_attachment(data) and path and path.is_file():
             markdown = (child["key"], path)
+    if preferred:
+        pdfs = [p for p in pdfs if p["key"] == preferred]
     pdf = choose_pdf({"url": item.get("data", {}).get("url", ""), "pdfs": pdfs})
+    if preferred and not pdf:
+        raise ServiceError("指定原文已移除或不是有效原文，请在论文列表重新指定。")
     if pdf:
         info.update(pdf_key=pdf["key"], pdf_name=pdf["filename"], pdf_path=pdf["path"])
     if markdown:
@@ -324,7 +328,12 @@ class Summarizer(threading.Thread):
                         break
             if markdown is None:
                 raise ServiceError("条目还没有可读取的 Markdown 全文，请先转换。")
-            meta = dict(paper_meta(item, markdown), **attachment_links(children, item),
+            links = attachment_links(children, item, self.store.get_value("pdf:" + key))
+            source_job = self.store.statuses("jobs", [key]).get(key)
+            if (source_job and source_job["result_key"] and source_job["result_key"] == links.get("markdown_key")
+                    and links.get("pdf_key") and source_job["pdf_key"] != links["pdf_key"]):
+                raise ServiceError("已有 Markdown 与选中的原文不同，请先核对原文及全文附件。")
+            meta = dict(paper_meta(item, markdown), **links,
                         format_version=2, language=self.settings["summary_language"])
             client = self.client()
             self._progress(key, f"正在阅读（{client.display}）…")
@@ -377,7 +386,8 @@ class Summarizer(threading.Thread):
                 if "pdf_key" not in job["meta"]:
                     children = [c for c in self.zotero.children(key)
                                 if c["data"].get("itemType") == "attachment" and not c["data"].get("deleted")]
-                    job["meta"].update(attachment_links(children, self.zotero.item(key)))
+                    job["meta"].update(attachment_links(children, self.zotero.item(key),
+                                                       job["meta"].get("pdf_key") or self.store.get_value("pdf:" + key)))
                 # Migration never edits the text or calls a provider.
                 job["meta"].setdefault("language", "en" if set(job["card"]["sections"]) & set(SECTIONS["en"]) else "zh")
                 job["meta"]["format_version"] = 2

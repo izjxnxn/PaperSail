@@ -99,7 +99,7 @@ class Store:
         fields = {
             "jobs": "markdown,pdf_key,exported",
             "summaries": "file,note_key,json_extract(meta,'$.summary_path') AS summary_path",
-            "translations": "file,json_extract(meta,'$.warnings') AS warnings",
+            "translations": "file,json_extract(meta,'$.warnings') AS warnings,json_extract(meta,'$.preview') AS preview",
         }[table]
         keys = list(keys)
         result = {}
@@ -335,6 +335,11 @@ class Store:
             self.db.execute("INSERT OR REPLACE INTO translations (key,title,created,updated,meta) VALUES (?,?,?,?,?)",
                             (key, title, now, now, json.dumps(meta or {})))
             return True
+
+    def translation_meta(self, key: str) -> dict:
+        with self.lock:
+            row = self.db.execute("SELECT meta FROM translations WHERE key=?", (key,)).fetchone()
+        return json.loads(row[0]) if row else {}
 
     def translations(self) -> dict[str, dict]:
         with self.lock:

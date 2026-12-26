@@ -7,6 +7,9 @@ dist/
 qa/
 resources/*.xpi
 resources/*.ico
+resources/PaperSail.png
+resources/PaperSail.svg
+*.lnk
 *.spec
 backup-*/
 settings.json
@@ -20,3 +23,5 @@ work/
 engines/
 验收报告.md
 qa-*/
+/验证-*/
+/试用数据-*/

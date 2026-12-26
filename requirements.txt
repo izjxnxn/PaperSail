@@ -2,3 +2,8 @@ PySide6-Essentials>=6.8,<7
 requests>=2.32,<3
 pypdf>=5.4,<6
 PyInstaller>=6.11,<7
+PyMuPDF>=1.27,<2
+python-docx>=1.2,<2
+latex2mathml==3.81.1
+mathml2omml==0.0.2
+ziamath==0.13

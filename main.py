@@ -12,6 +12,7 @@ import sys
 def main():
     parser = argparse.ArgumentParser(description="文舟 PaperSail · Zotero PDF 转 Markdown 工具")
     parser.add_argument("--data-dir", type=Path, help="独立配置目录（测试用，扩展进程需设置同一环境变量）")
+    parser.add_argument("--studio", type=Path, help="直接译审指定 PDF，不启动自动任务")
     parser.add_argument("--smoke-test", type=Path, help="保存界面截图后自动退出，不启动云端解析")
     parser.add_argument("--test-port", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--prepare-upgrade", action="store_true", help="仅在隔离副本中校验旧数据，不启动任务")
@@ -88,6 +89,32 @@ def main():
         return 1
     handler = RotatingFileHandler(config.home / "application.log", maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
     logging.basicConfig(level=logging.INFO, handlers=[handler], format="%(asctime)s %(message)s")
+    if args.studio:
+        from zotero_mineru.design import apply_theme
+        from zotero_mineru.studio_ui import Studio
+        try:
+            mode = config.data["theme"]
+            apply_theme(app, mode == "dark" or (mode == "system" and app.styleHints().colorScheme() == Qt.ColorScheme.Dark))
+            studio = Studio(config, args.studio.resolve())
+            if args.smoke_test:
+                from zotero_mineru.studio_export import export
+                studio.show()
+                app.processEvents()
+                studio.grab().save(str(args.smoke_test))
+                for mode in ("html", "docx", "dual"):
+                    suffix = ".pdf" if mode == "dual" else "." + mode
+                    export(studio.doc, studio.path, args.smoke_test.with_suffix(suffix), mode)
+                studio.close()
+            else:
+                studio.exec()
+            return 0
+        except Exception as error:
+            logging.exception("无法打开译审项目")
+            if not args.smoke_test:
+                QMessageBox.warning(None, "译审与导出", str(error))
+            return 1
+        finally:
+            lock.unlock()
     window = Window(config, smoke=bool(args.smoke_test))
     window.show()
     if args.smoke_test:

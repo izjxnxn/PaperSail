@@ -24,13 +24,13 @@ class TestRelease(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name)
         self.sha = hashlib.sha256(b"test").hexdigest()
-        self.name = "PaperSail-2.9.1-Setup-x64.exe"
-        self.asset = u.Asset(self.name, u.LATEST, self.sha, 4, "2.9.1")
-        self.meta = dict(tag_name="v2.9.1", assets=[
+        self.name = "PaperSail-3.0.1-Setup-x64.exe"
+        self.asset = u.Asset(self.name, u.LATEST, self.sha, 4, "3.0.1")
+        self.meta = dict(tag_name="v3.0.1", assets=[
             dict(name=n, size=4, digest="sha256:"+self.sha) for n in
-            (self.name, "PaperSail-2.9.1-Portable-x64.zip", u.PLUGIN, "updates.json")])
+            (self.name, "PaperSail-3.0.1-Portable-x64.zip", u.PLUGIN, "updates.json")])
         self.plugin = dict(version="2.3.6", update_hash="sha256:"+self.sha,
-                           update_link=u.PROJECT+"/releases/download/v2.9.1/"+u.PLUGIN)
+                           update_link=u.PROJECT+"/releases/download/v3.0.1/"+u.PLUGIN)
 
     def release(self):
         manifest = {"addons":{u.PLUGIN_ID:{"updates":[self.plugin]}}}
@@ -53,11 +53,11 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(release.setup.sha,self.sha)
         self.assertEqual(release.plugin.version,"2.3.6")
         self.assertTrue(release.portable.url.endswith("Portable-x64.zip"))
-        self.assertTrue(release.setup.url.startswith(u.PROJECT + "/releases/download/v2.9.1/"))
+        self.assertTrue(release.setup.url.startswith(u.PROJECT + "/releases/download/v3.0.1/"))
 
     def test_same_main_new_plugin(self):
         self.meta["tag_name"] = "v" + u.__version__
-        self.plugin["update_link"] = self.plugin["update_link"].replace("2.9.1", u.__version__)
+        self.plugin["update_link"] = self.plugin["update_link"].replace("3.0.1", u.__version__)
         release = self.release()
         self.assertIsNone(release.setup)
         self.assertEqual(release.plugin.version,"2.3.6")
@@ -187,6 +187,6 @@ class TestMigration(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             m.prepare(self.home)
         self.assertEqual(path.read_bytes(),b"invalid database")
-        (self.home/m.MARKER).write_text('{"version":"2.9.1"}')
+        (self.home/m.MARKER).write_text('{"version":"3.0.1"}')
         with self.assertRaisesRegex(ValueError,"降级"):
             m.prepare(self.home)

@@ -89,6 +89,7 @@ DEFAULTS = {
     # 保留排版翻译（双语对照 PDF，译左原右）：服务商/模型留空表示与 AI 总结相同；qps = 同时发出的翻译请求数。
     "translate_provider": "", "translate_model": "", "translate_qps": 8, "translate_font": "serif",
     "translate_keep_refs": False, "translate_auto_terms": True, "translate_mono": False,
+    "translate_tables": False,
     "settings_version": 3,
     "check_updates": True, "download_updates": False,
     "check_engine_updates": True, "auto_install_engine": False,

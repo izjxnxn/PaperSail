@@ -33,7 +33,10 @@ def translate(s):
             for k,r in zip(todo,results):
                 memo[k] = sp.decode(r.hypotheses[0]) or k
             cache.write_text(json.dumps(memo,ensure_ascii=False),encoding="utf8")
-    return ''.join(memo.get(p.strip(),p) if not keep.fullmatch(p) else p for p in parts)
+    # SentencePiece sometimes leaves the word-boundary token in the decoded
+    # fixture. Only clean model output, never the source or protected tags.
+    return ''.join(memo[p.strip()].replace("▁"," ").strip() if p.strip() in memo and not keep.fullmatch(p)
+                   else p for p in parts)
 
 def answer(prompt):
     for match in reversed(list(re.finditer(r'\[\s*\{\s*"', prompt))):

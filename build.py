@@ -73,6 +73,7 @@ for distribution in metadata.distributions():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bridge-only", action="store_true")
+    parser.add_argument("--local", action="store_true", help="只构建本地程序，跳过发布包和安装程序")
     parser.add_argument("--worker", action="store_true", help="同时重新打包翻译引擎 BabelDocWorker（较慢）")
     args = parser.parse_args()
     xpi = build_bridge()
@@ -88,6 +89,8 @@ def main():
     command = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
         "--name", "PaperSail", "--icon", str(icon),
         "--version-file", str(ROOT / "tools/papersail-version.txt"),
+        "--collect-data","ziamath","--collect-data","ziafont","--collect-data","latex2mathml",
+        "--collect-data","docx",
         "--add-data", str(ROOT / "zotero_mineru/*.svg") + os.pathsep + "zotero_mineru",
         "--add-data", str(ROOT / "resources") + os.pathsep + "resources", str(ROOT / "main.py")]
     # Other document tools on PATH can supply incompatible ICU DLLs to dependency scanning.
@@ -105,7 +108,8 @@ def main():
     shutil.copy2(xpi, delivery / xpi.name)
     shutil.copy2(ROOT / "使用说明.md", delivery / "使用说明.md")
     shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", delivery / "THIRD_PARTY_NOTICES.md")
-    subprocess.run([sys.executable, str(ROOT / "tools/package_release.py")], cwd=ROOT, check=True)
+    if not args.local:
+        subprocess.run([sys.executable, str(ROOT / "tools/package_release.py")], cwd=ROOT, check=True)
     print("Executable:", delivery / "PaperSail.exe", flush=True)
 
 

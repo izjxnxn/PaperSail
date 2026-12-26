@@ -41,18 +41,18 @@ def check(home, legacy, bundle):
         from dataclasses import replace
         with patch.object(updates,"stream",transfer):
             path = eu.install(home,replace(pkg,local=None),cancel,progress.append)
-        assert eu.current(home)=="2.8.8" and engine_command()==[str(path)]
-        assert eu.babel_version(home,"2.8.8")=="0.8.2"
+        assert eu.current(home)==pkg.worker and engine_command()==[str(path)]
+        assert eu.babel_version(home,pkg.worker)==pkg.babel
         assert eu.state(home)["previous"]=="2.8.4"
         assert old.exists() and path.exists()
-        selfcheck(path, "0.8.2")
+        selfcheck(path, pkg.babel)
         assert eu.rollback(home,cancel)==old
-        assert engine_command()==[str(old)] and eu.state(home)["hold"]=="2.8.8"
+        assert engine_command()==[str(old)] and eu.state(home)["hold"]==pkg.worker
         selfcheck(old, "0.6.4")
         assert eu.install(home,pkg,cancel,progress.append)==path
-        assert eu.current(home)=="2.8.8" and not eu.state(home)["hold"]
+        assert eu.current(home)==pkg.worker and not eu.state(home)["hold"]
         assert cfg.path.read_bytes()==saved
-        print("2.8.4 -> verified simulated download -> 2.8.8 -> rollback -> offline 2.8.8, settings unchanged",flush=True)
+        print(f"2.8.4 -> verified simulated download -> {pkg.worker} -> rollback -> offline {pkg.worker}, settings unchanged",flush=True)
 
 if __name__=="__main__":
     assert __debug__ and os.environ["MINERU_ZOTERO_HOME"] and Path.home().is_relative_to(Path(os.environ["TEMP"]))

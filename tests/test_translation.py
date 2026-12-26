@@ -208,6 +208,64 @@ class TranslatorFlowTests(unittest.TestCase):
     def job(self):
         return self.h.store.translations().get("PAPER001")
 
+    def test_manual_pdf_is_shared_by_conversion_summary_and_translator(self):
+        from zotero_mineru.summarizer import attachment_links
+        from zotero_mineru.clients import ServiceError
+        second = self.h.pdf("OTHER001", "PAPER001", "Other.pdf", added="2026-03-01")
+        self.h.engine.handle("source", ("PAPER001", "OTHER001"))
+        self.assertEqual(self.h.rows()["PAPER001"]["pdf_key"], "OTHER001")
+        worker = self.translator()
+        children = worker._children("PAPER001")
+        links = attachment_links(children, worker.zotero.item("PAPER001"), "OTHER001")
+        self.assertEqual(links["pdf_key"], "OTHER001")
+        self.assertEqual(worker._source_pdf("PAPER001", children, "OTHER001")[0], second)
+        with self.assertRaises(ServiceError):
+            worker._source_pdf("PAPER001", children, "PDFORIG1")
+        with self.assertRaises(ServiceError):
+            worker._source_pdf("PAPER001", [c for c in children if c["key"] != "OTHER001"])
+        with self.assertRaises(ServiceError):
+            attachment_links(children, {}, "PDFDOC2X")
+
+    def test_selected_pages_are_separate_then_full_translation_is_allowed(self):
+        from pypdf import PdfReader, PdfWriter
+        writer = PdfWriter()
+        for width in (201,202,203):
+            writer.add_blank_page(width=width, height=300)
+        writer.write(self.original)
+        worker = self.translator(translate_mono=True, translate_tables=True)
+        self.h.engine.handle("scan", None)
+        worker.handle("pages", [("PAPER001","Title","PDFORIG1","3,1")])
+        with mock.patch("zotero_mineru.translation.shutil.rmtree"):
+            worker.process_one()
+        job = self.job()
+        self.assertEqual(job["stage"], "done", job["error"])
+        self.assertEqual(job["meta"]["source_pages"], [1,3])
+        self.assertTrue(Path(job["meta"]["preview"]).exists())
+        self.assertEqual(job["file"], "")
+        self.assertFalse(self.h.state["attach_requests"])
+        self.h.engine.publish()
+        self.assertEqual(self.h.rows()["PAPER001"]["translation_status"], "未翻译")
+        folder = self.root / "work/translations/PAPER001"
+        self.assertEqual([p.mediabox.width for p in PdfReader(folder/"source.pdf").pages], [201,203])
+        self.assertEqual(len(PdfReader(self.original).pages), 3)
+        request = json.loads((folder/"out/seen.json").read_text(encoding="utf8"))["job"]
+        self.assertTrue(request["translate_tables"])
+        self.assertFalse(request["mono"])
+        worker.handle("enqueue", [("PAPER001","Title")])
+        self.assertEqual(self.job()["stage"], "queued")
+        self.assertNotIn("page_range", self.job()["meta"])
+
+    def test_page_range_out_of_bounds_cannot_fall_through_to_full_translation(self):
+        from pypdf import PdfWriter
+        writer = PdfWriter()
+        writer.add_blank_page(width=300, height=300)
+        writer.write(self.original)
+        worker = self.translator()
+        worker.handle("pages", [("PAPER001","Title","PDFORIG1","1-2")])
+        worker.process_one()
+        self.assertEqual(self.job()["stage"], "failed")
+        self.assertFalse(self.h.state["attach_requests"])
+
     def test_translates_the_original_pdf_and_attaches_the_bilingual_pdf(self):
         self.h.engine.handle("scan", None)  # the list was read from Zotero before the PDF existed
         translator = self.translator(translate_mono=True)

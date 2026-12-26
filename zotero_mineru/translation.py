@@ -80,13 +80,42 @@ def translation_display(settings):
     return f"{PROVIDERS[provider][0]} · {model}"
 
 
+def selected_pages(value: str, total: int) -> list[int]:
+    """Physical PDF pages, one-based, in source order."""
+    import re
+    selected = set()
+    for part in value.replace("，", ",").split(","):
+        match = re.fullmatch(r"\s*([1-9][0-9]{0,6})(?:\s*[-–]\s*([1-9][0-9]{0,6}))?\s*", part)
+        if not match:
+            raise ServiceError("请输入页码或连续范围，如 1,3-5。")
+        start, end = int(match[1]), int(match[2] or match[1])
+        if not 1 <= start <= end <= total:
+            raise ServiceError(f"页码必须在 1 至 {total} 之间，起始页不能大于结束页。")
+        selected.update(range(start, end+1))
+    return sorted(selected)
+
+
+def excerpt(source, output, numbers):
+    from pypdf import PdfReader, PdfWriter
+    def count_links(page):
+        return sum(1 for a in (page.annotations or []) if a.get_object().get("/Subtype") == "/Link")
+    writer = PdfWriter()
+    with source.open("rb") as stream:
+        reader = PdfReader(stream)
+        original = sum(count_links(reader.pages[n-1]) for n in numbers)
+        writer.append(reader, pages=[n-1 for n in numbers], import_outline=False)
+        with output.open("xb") as target:
+            writer.write(target)
+        return max(0, original - sum(count_links(page) for page in writer.pages))
+
+
 def outcome(result: dict) -> tuple[str, list[str]]:
     """Summary line and the warnings the user should look at, from the engine's report."""
     usage, paragraphs = result.get("usage", {}), result.get("paragraphs", {})
     minutes = max(1, round(result.get("seconds", 0) / 60))
     line = (f"{result.get('pages', 0)} 页，{usage.get('calls', 0)} 次调用，输入约 {usage.get('input', 0)} / "
             f"输出 {usage.get('output', 0)} tokens，用时约 {minutes} 分钟")
-    warnings = []
+    warnings = list(result.get("quality", {}).get("warnings", []))
     if result.get("missing_glyphs"):
         warnings.append("字体缺字：" + "".join(result["missing_glyphs"][:10]))
     if result.get("broken_chars"):
@@ -120,7 +149,11 @@ class Translator(threading.Thread):
         self.process: subprocess.Popen | None = None
         self.outdated_warned = False
 
-    def command(self, action: str, data=None):
+    def command(self, action: str, data=None, *, sources=None):
+        if action == "enqueue":
+            if sources is None:
+                _, sources = self.store.paper_choices([key for key, _ in data])
+            data = [(key, title, sources.get(key, "")) for key, title in data]
         if action == "cancel":
             self.cancelled.set()  # stop the running engine at once; the queue itself is cleared by the thread
             self._kill()
@@ -162,10 +195,17 @@ class Translator(threading.Thread):
         if action == "configure":
             self.settings, self.keys = copy.deepcopy(data[0]), dict(data[1])
             self.zotero = self.zotero_factory(self.settings["zotero_port"], self.bridge_token)
-        elif action == "enqueue":
+        elif action in ("enqueue", "pages"):
             self.cancelled.clear()
-            meta = {"destination": translation_destination(self.settings)}
-            count = sum(self.store.enqueue_translation(key, title, meta=meta) for key, title in data)
+            count = 0
+            for key, title, *options in data:
+                meta = {"destination": translation_destination(self.settings),
+                        "translate_tables": self.settings.get("translate_tables", False)}
+                if options:
+                    meta["confirmed_pdf"] = options[0]
+                if action == "pages":
+                    meta["page_range"] = options[1]
+                count += self.store.enqueue_translation(key, title, meta=meta)
             self.log(f"已将 {count} 篇论文加入保留排版翻译队列（{translation_display(self.settings)}）。")
             self.emit("translations", None)
         elif action == "cancel":
@@ -247,15 +287,18 @@ class Translator(threading.Thread):
         return [c for c in self.zotero.children(key)
                 if c["data"].get("itemType") == "attachment" and not c["data"].get("deleted")]
 
-    def _source_pdf(self, key: str, children: list[dict]) -> tuple[Path, str, str]:
+    def _source_pdf(self, key: str, children: list[dict], confirmed="") -> tuple[Path, str, str]:
         """The paper's original PDF on this computer (never a translation) and its file name."""
         originals = [c for c in children if c["data"].get("contentType") == "application/pdf"
                      and c["data"].get("linkMode") != "linked_url" and not is_translated_pdf(c["data"])]
         if not originals:
             raise ServiceError("条目下没有原文 PDF（只有译文或没有 PDF）。")
-        url = self.zotero.item(key).get("data", {}).get("url", "")
-        originals.sort(key=lambda c: (not (url and c["data"].get("url") == url), c["data"].get("dateAdded", "")))
-        child = originals[0]
+        from .summarizer import attachment_links
+        preferred = self.store.get_value("pdf:" + key)
+        selected = attachment_links(originals, self.zotero.item(key), preferred).get("pdf_key")
+        if not selected or confirmed and selected != confirmed:
+            raise ServiceError("原文选择已变化，请核对要翻译的 PDF 并重新加入队列。")
+        child = next(c for c in originals if c["key"] == selected)
         path = self.zotero.file_path(child["key"], child.get("links", {}).get("enclosure", {}).get("href", ""))
         if not path.is_file():
             raise ServiceError("PDF 暂不在本机（可在 Zotero 中双击条目下载）。", retryable=True)
@@ -292,7 +335,7 @@ class Translator(threading.Thread):
             self.store.update_translation(key, stage="done", progress="条目已有双语 PDF，跳过")
             self.emit("translation_attached", key)  # the list may not know this PDF yet
             return
-        source, source_name, source_key = self._source_pdf(key, children)
+        source, source_name, source_key = self._source_pdf(key, children, job["meta"].get("confirmed_pdf"))
         data = item.get("data", {})
         creator = item.get("meta", {}).get("creatorSummary", "")
         try:
@@ -303,12 +346,23 @@ class Translator(threading.Thread):
         folder = self.work_dir / key
         shutil.rmtree(folder, ignore_errors=True)
         (folder / "out").mkdir(parents=True)
-        shutil.copy2(source, folder / "source.pdf")  # Zotero's file stays untouched and unlocked
+        page_range = job["meta"].get("page_range")
+        numbers = None
+        if page_range is not None:
+            total = page_count(source)
+            if not total:
+                raise ServiceError("无法读取 PDF 页数，请检查原文是否完整或有打开密码。")
+            numbers = selected_pages(page_range, total)
+            removed_links = excerpt(source, folder / "source.pdf", numbers)
+        else:
+            shutil.copy2(source, folder / "source.pdf")  # Zotero's file stays untouched and unlocked
         source_sha = fingerprint(folder / "source.pdf")
         pages = page_count(folder / "source.pdf") or 0
         request = {"input": str(folder / "source.pdf"), "output_dir": str(folder / "out"), "work_dir": str(folder / "tmp"),
                    "name": pdf_filename(base_name), "mono_name": pdf_filename(base_name, MONO_PREFIX),
-                   "mono": self.settings.get("translate_mono", False), "provider": provider, "model": model, "base": base,
+                   "mono": self.settings.get("translate_mono", False) and not numbers,
+                   "translate_tables": job["meta"].get("translate_tables", False), "source_pages": numbers,
+                   "provider": provider, "model": model, "base": base,
                    "lang_in": "en", "lang_out": "zh", "qps": self.settings.get("translate_qps", 8),
                    "font": self.settings.get("translate_font", "serif"),
                    "keep_references": self.settings.get("translate_keep_refs", False),
@@ -322,7 +376,10 @@ class Translator(threading.Thread):
         if agent:
             from .agent_reading import PaperSources
             from .summarizer import attachment_links
-            md = attachment_links(children, item).get("markdown_path")
+            links = attachment_links(children, item, source_key)
+            converted = self.store.statuses("jobs", [key]).get(key)
+            mismatch = converted and converted.get("result_key") == links.get("markdown_key") and converted.get("pdf_key") != source_key
+            md = None if numbers or mismatch else links.get("markdown_path")
             sources = PaperSources(Path(md).read_text(encoding="utf-8") if md else None,
                                    folder / "source.pdf", self.log, pdf_sha=source_sha)
             with local_worker(agent, model, lambda: self.cancelled.is_set() or self.stopping.is_set(),
@@ -347,10 +404,26 @@ class Translator(threading.Thread):
             return  # stopped while the engine was working
         line, warnings = outcome(result)
         dual, mono = Path(result["dual"]), Path(result["mono"]) if result.get("mono") else None
-        if agent:
+        if not result.get("quality") and agent:
             restored = preserve_figure_labels(dual)
             if restored:
                 self.log(f"已从原文恢复 {restored} 个插图中缺失的旋转标签。")
+        if numbers:
+            if result.get("pages") != len(numbers):
+                raise ServiceError("试译页数与所选页数不同，未导出。")
+            if removed_links and result.get("quality"):
+                result["quality"]["summary"].append(f"选页时已移除 {removed_links} 个链接（如跳向选区外的引用）。")
+            output = Path(self.settings["output_root"])
+            output.mkdir(parents=True, exist_ok=True)
+            target = publish_file(output, pdf_filename(base_name, f"试译_{numbers[0]}起共{len(numbers)}页_"), key, source=dual)
+            meta = dict(job["meta"], preview=str(target), source_pages=numbers, source_key=source_key,
+                        quality=result.get("quality", {}), warnings=warnings)
+            self.store.update_translation(key, stage="done", file="", meta=meta,
+                                          progress=f"指定页试译已导出至 {target}，可继续翻译全文。")
+            self.log(f"试译完成：{target}")
+            shutil.rmtree(folder, ignore_errors=True)
+            self.emit("preview_ready", str(target))
+            return
         if self.settings["storage_mode"] == "link":
             # Link mode keeps every file in the output folder, like the Markdown files.
             output_root = Path(self.settings["output_root"])
@@ -361,7 +434,7 @@ class Translator(threading.Thread):
             shutil.rmtree(folder, ignore_errors=True)
         meta = {"source": str(source), "source_key": source_key, "source_sha": source_sha,
                 "mode": self.settings["storage_mode"], "base_name": base_name,
-                "model": result.get("model", ""), "warnings": warnings,
+                "model": result.get("model", ""), "warnings": warnings, "quality": result.get("quality", {}),
                 **{name: result.get(name) for name in ("pages", "usage", "paragraphs", "seconds", "untranslated_pages",
                                                        "missing_glyphs", "broken_chars", "preserved_reference_pages")}}
         self.store.update_translation(key, stage="attach", resume_stage="attach", file=str(dual),

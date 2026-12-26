@@ -479,8 +479,10 @@ class Engine(threading.Thread):
 
     def preview_rows(self, papers, fetched):
         """Read-only display for a collection outside the batch. Never reconcile jobs or enqueue work."""
+        _, choices = self.store.paper_choices([p["key"] for p in papers])
         for paper in papers:
-            pdf = choose_pdf(paper)
+            preferred = choices.get(paper["key"])
+            pdf = choose_pdf(paper if not preferred else {"pdfs": [p for p in paper["pdfs"] if p["key"] == preferred]})
             paper.update(preview=True, selected=False, pdf_key=pdf["key"] if pdf else "",
                          pdf_name=pdf["filename"] if pdf else "", md_name="—",
                          status="已有 Markdown" if paper["markdowns"] else "未勾选" if pdf else "暂无 PDF",
@@ -516,8 +518,7 @@ class Engine(threading.Thread):
                 row.update(summary_status="—" if not paper["markdowns"] else "未总结", summary_detail="")
             translation = translations.get(paper["key"])
             row["translation_stage"] = (translation or {}).get("stage", "")
-            row["original_pdf"] = any(not any(TRANSLATION.search(pdf.get(field) or "") for field in ("filename", "title"))
-                                      for pdf in paper["pdfs"])
+            row["original_pdf"] = bool(paper.get("pdf_key"))
             row["translations"] = paper.get("translations") or self._attached_since_scan(
                 translation, (translation or {}).get("file"), fetched)
             if row["translations"]:
@@ -528,6 +529,8 @@ class Engine(threading.Thread):
             elif translation and translation["stage"] != "done":
                 row.update(translation_status=translation_label(translation),
                            translation_detail=translation["error"] or translation["progress"])
+            elif translation and translation.get("preview"):
+                row.update(translation_status="未翻译", translation_detail=translation["progress"])
             elif translation:
                 row.update(translation_status="未翻译", translation_detail="上次生成的双语 PDF 已被删除，可重新翻译")
             else:
@@ -1007,6 +1010,17 @@ class Engine(threading.Thread):
                 pieces.append((part.get("page_ranges") or "全部", piece))
                 embedded, missing = embedded + e, missing + m
             text = join_parts(pieces)
+            if job.get("source_sha") and all("first" in p and "last" in p for p in job["parts"]):
+                # Persist independently of the per-job directory purged after attachment.
+                from .studio_model import atomic, cache, parse_parts
+                try:
+                    blocks = parse_parts(job["parts"], self._pdf_path(job))
+                    sha = job["source_sha"]
+                    atomic(cache(self.work_dir,sha,"structure"),
+                           dict(version=1,sha=sha,pages=job["parts"][-1]["last"],
+                                method="MinerU",blocks=blocks))
+                except Exception as error:
+                    self.log(f"未保存结构索引（{type(error).__name__}），继续生成 Markdown。")
             name = job["md_name"] or markdown_filename(fallback_base(job["creator"], job["title"], job["pdf_name"]))
             output_root = Path(self.settings["output_root"])
             if self.settings["storage_mode"] == "link":

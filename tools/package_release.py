@@ -66,7 +66,9 @@ def main():
         shutil.copy2(python_license, license_dir / "Python-LICENSE.txt")
     for distribution in metadata.distributions():
         for filename in distribution.files or []:
-            if ".dist-info/licenses/" in str(filename).replace("\\", "/"):
+            path = str(filename).replace("\\", "/").lower()
+            if ".dist-info/licenses/" in path or (".dist-info/" in path and
+                    Path(filename).name.lower().startswith(("license", "licence", "copying", "notice"))):
                 source = Path(distribution.locate_file(filename))
                 if source.is_file():
                     target = license_dir / distribution.metadata["Name"] / source.name

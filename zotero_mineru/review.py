@@ -101,6 +101,8 @@ class ReviewDialog(QDialog):
                     direct.append(row)
                     state = "继续转换" if kind == "markdown" and row.get("conversion_stage") in ACTIVE else ACTION[kind]
             values = [state, row["title"], row["creator"], row["date"], row["collections"], row["key"]]
+            if kind == "translation" and len(row.get("pdfs", [])) > 1 and row.get("pdf_name"):
+                values[1] += f"  ·  {row['pdf_name']} [{row['pdf_key']}]"
             node = QTreeWidgetItem(table, values)
             for i, text in enumerate(values):
                 node.setToolTip(i, text)
