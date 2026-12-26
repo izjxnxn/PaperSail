@@ -16,11 +16,13 @@ import base64
 import html
 import json
 import re
+from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
 
 from .clients import ServiceError
-from .llm import ContextTooLong, LLMClient
+from .agent_client import AgentClient
+from .llm import ContextTooLong
 from .markdown import HTML_IMAGE, MD_IMAGE
 
 
@@ -481,8 +483,23 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
     `cancelled` is checked before every model call; once it returns True, Cancelled is raised.
     `step(calls done, calls planned)` is reported before every model call, for a progress bar.
     """
-    if isinstance(client, LLMClient):
+    if hasattr(client, "cancelled"):
         client.cancelled = cancelled
+    if depth == "files":
+        from .agent_reading import read_files
+        return read_files(client, meta, markdown, lang=lang, base_dir=base_dir, vision_max=vision_max,
+                          max_words=max_words, cancelled=cancelled, log=log, step=step)
+    session = nullcontext()
+    if isinstance(client, AgentClient):
+        from .agent_reading import PaperSources
+        session = client.paper_session(PaperSources(markdown, meta.get("pdf_path"), log))
+    with session:
+        return _summarize_text(client, meta, markdown, lang, depth, budget, part_tokens, max_output,
+                               max_words, vision, vision_max, base_dir, log, cancelled, step)
+
+
+def _summarize_text(client, meta, markdown, lang, depth, budget, part_tokens, max_output,
+                    max_words, vision, vision_max, base_dir, log, cancelled, step):
     initial_requests = getattr(client, "requests_sent", 0)
     figures = []
     image_stats, sent = {}, set()
@@ -555,6 +572,8 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
                 if missing:
                     raise ServiceError("大模型输出缺少以下部分：" + "、".join(missing) + "。可换用更强的模型后重试。", retryable=True)
             if depth == "deep":
+                if isinstance(client, AgentClient):
+                    client.renew()
                 log("正在重新阅读" + ("全文" if whole else "全部笔记") + "，逐项核对、补全论文卡片…")
                 zh = lang == "zh"
                 checked = call(CHECK[lang].format(
@@ -575,12 +594,16 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
                 meta["unabridged_card"] = card
             card = fit_card(call, card, lang, max_words, log)
             usage["requests"] = getattr(client, "requests_sent", usage["calls"]) - initial_requests
+            if not getattr(client, "usage_reported", True):
+                usage.update(input="未知", output="未知")
             usage.update(image_stats)
             return card, usage
         except ContextTooLong:
             size = min(budget, estimate_tokens(text))
             if size <= 4000:
                 raise
+            if isinstance(client, AgentClient):
+                client.renew()
             budget = size // 2
             log(f"论文超过模型上下文长度，改为每段约 {min(part_tokens, budget)} tokens 分段精读后重试。")
 
@@ -602,6 +625,11 @@ def render_card(meta: dict, card: dict, lang: str, model: str) -> str:
         "keywords": card["keywords"], "summary": card["one_line"], "word_count": card_words(card),
         "figures_viewed": meta.get("figures_viewed", 0), "generated_by": model, "generated_at": date.today().isoformat(),
     }
+    if audit := meta.get("reading_audit"):
+        front["verified_markdown_parts"] = sum(n.startswith("part-") and n.endswith(".md") for n in audit["files"])
+        front["reading_passes"] = len(audit["passes"])
+        front["pdf_pages_checked_per_pass"] = [p["pdf_pages"] for p in audit["passes"]]
+        front["source_markdown_sha256"] = audit["markdown_sha256"]
     lines = ["---", *[f"{k}: {_yaml(v)}" for k, v in front.items()], "---", ""]
     lines.append(("# 论文总结：" if lang == "zh" else "# Paper card: ") + meta.get("title", ""))
     lines.append("")

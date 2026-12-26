@@ -1,5 +1,7 @@
 # 数据与安全
 
+本地 Agent 使用你选择的 CLI 和账号，可能通过网络提交论文内容、图片和 PDF 页面，产生费用并保存历史记录。请核对程序路径，只处理允许交给相应服务的材料。临时目录与只读工具用于限制论文访问范围，无法取代系统级隔离。任务结束后 PaperSail 不会删除 Agent 自身的历史记录。
+
 发布包不应包含任何真实 API Key、个人 `settings.json` / `bridge.json`、数据库、日志或论文文件。用户配置位于 `%LOCALAPPDATA%\ZoteroMinerU`，与 EXE 和项目源码分开。API Key 使用当前 Windows 账户的 DPAPI 加密。
 
 发布前运行 `python tools/audit_release.py`；在本机还可加 `--check-local-config`，仅在内存中读取已保存密钥，与源码、发布 ZIP、EXE 内嵌模块进行比对。工具只输出问题位置，不输出密钥值，也不会修改个人配置。

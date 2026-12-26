@@ -21,6 +21,8 @@ from .clients import (BILINGUAL_PREFIX, MONO_PREFIX, ServiceError, ZoteroClient,
                       is_markdown_attachment, is_translated_pdf, safe_message)
 from .config import BRIDGE_TRANSLATION_PROTOCOL
 from .llm import PROVIDERS
+from .agent_discovery import spec
+from .agent_translation import local_worker, cache_model, preserve_figure_labels
 from .markdown import fallback_base, page_count, publish_file, valid_filename, fingerprint
 from .resources import installed_worker
 
@@ -63,6 +65,19 @@ def translation_model(settings: dict) -> tuple[str, str, str]:
     model = (settings.get("translate_model") if settings.get("translate_provider") else "") \
         or settings["llm_models"].get(provider) or (models[0] if models else "")
     return provider, model, settings["llm_bases"].get(provider, "")
+
+
+def translation_destination(settings):
+    agent = spec(settings, "translate")
+    return agent.destination if agent else list(translation_model(settings))
+
+
+def translation_display(settings):
+    agent = spec(settings, "translate")
+    if agent:
+        return agent.display
+    provider, model, _ = translation_model(settings)
+    return f"{PROVIDERS[provider][0]} · {model}"
 
 
 def outcome(result: dict) -> tuple[str, list[str]]:
@@ -149,10 +164,9 @@ class Translator(threading.Thread):
             self.zotero = self.zotero_factory(self.settings["zotero_port"], self.bridge_token)
         elif action == "enqueue":
             self.cancelled.clear()
-            meta = {"destination": list(translation_model(self.settings))}
+            meta = {"destination": translation_destination(self.settings)}
             count = sum(self.store.enqueue_translation(key, title, meta=meta) for key, title in data)
-            provider, model, _ = translation_model(self.settings)
-            self.log(f"已将 {count} 篇论文加入保留排版翻译队列（{PROVIDERS[provider][0]} · {model}）。")
+            self.log(f"已将 {count} 篇论文加入保留排版翻译队列（{translation_display(self.settings)}）。")
             self.emit("translations", None)
         elif action == "cancel":
             count = self.store.cancel_translations()
@@ -260,9 +274,13 @@ class Translator(threading.Thread):
         key = job["key"]
         provider, model, base = translation_model(self.settings)
         secret = self.keys.get(provider, "")
-        if job["meta"].get("destination") != [provider, model, base]:
+        agent = spec(self.settings, "translate")
+        if job["meta"].get("destination") != translation_destination(self.settings):
             raise ServiceError("旧翻译任务或模型已改变，请核对服务商后确认重试。")
-        if not secret and provider != "ollama":
+        if agent:
+            agent.check()
+            provider, model, base = "custom", cache_model(agent, self.glossary), ""
+        elif not secret and provider != "ollama":
             self.store.update_translation(key, progress="等待在设置中填写大模型 API Key", next_try=time.time() + 30)
             return
         command = self.command_factory()
@@ -296,13 +314,43 @@ class Translator(threading.Thread):
                    "keep_references": self.settings.get("translate_keep_refs", False),
                    "auto_terms": self.settings.get("translate_auto_terms", True),
                    "glossary": str(self.glossary) if self.glossary.is_file() else "", "page_count": pages}
-        (folder / "job.json").write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
-        self._progress(key, f"启动翻译引擎（{PROVIDERS[provider][0]} · {model}，{pages or '?'} 页）…")
-        result = self._run_engine(key, command, folder, secret)
+        self._progress(key, f"启动翻译引擎（{translation_display(self.settings)}，{pages or '?'} 页）…")
+        def run(token):
+            (folder / "job.json").write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
+            return self._run_engine(key, command, folder, token)
+
+        if agent:
+            from .agent_reading import PaperSources
+            from .summarizer import attachment_links
+            md = attachment_links(children, item).get("markdown_path")
+            sources = PaperSources(Path(md).read_text(encoding="utf-8") if md else None,
+                                   folder / "source.pdf", self.log, pdf_sha=source_sha)
+            with local_worker(agent, model, lambda: self.cancelled.is_set() or self.stopping.is_set(),
+                              stop_worker=self._kill, sources=sources) as bridge:
+                request.update(base=f"http://127.0.0.1:{bridge.server_port}/v1", qps=1)
+                try:
+                    result = run(bridge.secret)
+                except ServiceError:
+                    if bridge.error:
+                        raise bridge.error from None
+                    raise
+                if bridge.error:
+                    raise bridge.error
+                if result.get("usage", {}).get("failed"):
+                    raise ServiceError("存在失败的 Agent 翻译请求，未发布 PDF。")
+                result["model"] = agent.display
+                if not bridge.client.usage_reported:
+                    result["usage"].update(input="未知", output="未知")
+        else:
+            result = run(secret)
         if self.cancelled.is_set() or self.stopping.is_set() or key not in self.store.statuses("translations", [key]):
             return  # stopped while the engine was working
         line, warnings = outcome(result)
         dual, mono = Path(result["dual"]), Path(result["mono"]) if result.get("mono") else None
+        if agent:
+            restored = preserve_figure_labels(dual)
+            if restored:
+                self.log(f"已从原文恢复 {restored} 个插图中缺失的旋转标签。")
         if self.settings["storage_mode"] == "link":
             # Link mode keeps every file in the output folder, like the Markdown files.
             output_root = Path(self.settings["output_root"])
@@ -324,6 +372,8 @@ class Translator(threading.Thread):
 
     def _run_engine(self, key: str, command: list[str], folder: Path, secret: str) -> dict:
         environment = dict(os.environ, ZMT_LLM_KEY=secret, PYTHONIOENCODING="utf-8")
+        if self.settings.get("translate_agent"):
+            environment["NO_PROXY"] = "127.0.0.1,localhost"
         with (folder / "engine.log").open("wb") as log:
             process = self.process = subprocess.Popen(
                 [*command, "--job", str(folder / "job.json")], stdout=subprocess.PIPE, stderr=log,

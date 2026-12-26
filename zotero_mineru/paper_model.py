@@ -6,7 +6,7 @@ import re
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, QThreadPool, Qt, Signal
 from PySide6.QtGui import QColor
 
-from .design import icon
+from .design import color, icon
 
 Role = Qt.ItemDataRole
 NORMAL = Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
@@ -135,7 +135,7 @@ class PaperModel(QAbstractItemModel):
             if role == Role.DecorationRole and col == 1:
                 return icon("file")
             if role == Role.ForegroundRole and col == 2:
-                return QColor("#64748b")
+                return QColor(color("muted"))
             if role in (Role.DisplayRole, Role.ToolTipRole):
                 if col == 1:
                     name = child.get("filename") or child.get("title") or child["key"]
@@ -156,7 +156,7 @@ class PaperModel(QAbstractItemModel):
             if col == TRANSLATION_COLUMN:
                 return translation_percent(paper.get("translation_status", ""))
         if role == Role.ForegroundRole and col == 5 and not paper["markdowns"] and paper["status"] != "已完成":
-            return QColor("#94a3b8")
+            return QColor(color("muted"))
         if role == Role.ToolTipRole:
             if col == 0:
                 if paper.get("preview"):

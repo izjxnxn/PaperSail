@@ -14,6 +14,8 @@ from pathlib import Path
 
 from .clients import ServiceError, ZoteroClient, file_url_to_path, is_markdown_attachment, is_summary_attachment, safe_message
 from .config import BRIDGE_MIN_PROTOCOL
+from .agent_discovery import spec
+from .agent_client import AgentClient
 from .llm import LLMClient
 from .markdown import fallback_base, markdown_filename, publish_file, write_text
 from .summary import Cancelled, SECTIONS, card_words, note_html, render_card, summarize
@@ -24,10 +26,13 @@ OLD_PLUGIN = "Zotero 中的插件需要更新（设置页 → 安装/更新 Zote
 
 
 def request_meta(settings, *, auto=False):
+    agent = spec(settings, "summary")
     provider = settings.get("llm_provider", "")
-    return {"auto": auto, "destination": [provider, settings.get("llm_bases", {}).get(provider, ""),
-                                          settings.get("llm_models", {}).get(provider, "")],
-            "approved": not auto or settings.get("summary_ready", False)}
+    destination = agent.destination if agent else [
+        provider, settings.get("llm_bases", {}).get(provider, ""), settings.get("llm_models", {}).get(provider, "")]
+    if settings.get("summary_depth") == "files":
+        destination += ["files", settings.get("summary_vision_max", 30)]
+    return {"auto": auto, "destination": destination, "approved": not auto or settings.get("summary_ready", False)}
 
 
 def paper_meta(item: dict, markdown: Path) -> dict:
@@ -182,7 +187,11 @@ class Summarizer(threading.Thread):
     def log(self, value):
         self.emit("log", safe_message(value, self.keys.get(self.settings["llm_provider"], "")))
 
-    def client(self):
+    def client(self, *, api_only=False):
+        agent = spec(self.settings, "summary")
+        if agent and not api_only:
+            agent.check()
+            return AgentClient(agent)
         provider = self.settings["llm_provider"]
         return self.llm_factory(provider, self.keys.get(provider, ""), self.settings["llm_models"].get(provider, ""),
                                 self.settings["llm_bases"].get(provider, ""))
@@ -240,13 +249,14 @@ class Summarizer(threading.Thread):
             # The window only offers papers without a card, so an earlier finished summary was deleted: redo it.
             count = sum(self.store.enqueue_summary(key, title, again=True, meta=request_meta(self.settings))
                         for key, title in data)
-            self.log(f"已将 {count} 篇论文加入 AI 总结队列（{self.settings['llm_provider']}，"
-                     f"{'精读全文' if self.settings['summary_depth'] == 'deep' else '快速通读'}）。")
+            agent = spec(self.settings, "summary")
+            mode = {"quick": "快速通读", "files": "文件精读"}.get(self.settings["summary_depth"], "精读全文")
+            self.log(f"已将 {count} 篇论文加入 AI 总结队列（{agent.display if agent else self.settings['llm_provider']}，{mode}）。")
             self.emit("summaries", None)
         elif action == "probe":
             self.emit("llm_probe", self.client().probe())
         elif action == "models":
-            models = self.client().models()
+            models = self.client(api_only=True).models()
             self.emit("llm_models", models)
             self.emit("llm_probe", f"已获取 {len(models)} 个模型。")
 
@@ -290,7 +300,7 @@ class Summarizer(threading.Thread):
                     or not approval.get("approved")
                     or (approval.get("auto") and not self.settings.get("summary_auto"))):
                 raise ServiceError("历史任务、服务商变化或自动总结未获授权，请勾选论文后确认重试总结。")
-            if not self.keys.get(provider) and provider != "ollama":
+            if not spec(self.settings, "summary") and not self.keys.get(provider) and provider != "ollama":
                 self.store.update_summary(key, progress="等待在设置中填写大模型 API Key", next_try=time.time() + 30,
                                           meta=dict(approval, approved=False))
                 return
@@ -318,7 +328,10 @@ class Summarizer(threading.Thread):
                         format_version=2, language=self.settings["summary_language"])
             client = self.client()
             self._progress(key, f"正在阅读（{client.display}）…")
-            card, usage = summarize(client, meta, markdown.read_text(encoding="utf-8", errors="replace"),
+            file_reading = self.settings["summary_depth"] == "files"
+            if file_reading and not isinstance(client, AgentClient):
+                raise ServiceError("文件精读需要选择支持的本地 Agent。")
+            card, usage = summarize(client, meta, markdown.read_text(encoding="utf-8", errors="strict" if file_reading else "replace"),
                                     lang=self.settings["summary_language"], depth=self.settings["summary_depth"],
                                     budget=self.settings["summary_budget"], part_tokens=self.settings["summary_part_tokens"],
                                     max_output=self.settings["summary_max_output"] or None,

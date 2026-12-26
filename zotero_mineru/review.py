@@ -7,6 +7,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QCheckBox, QDialog, QHBoxLayout, QHeaderView, QLabel, QPushButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout)
 
+from .design import ItemTree
 from .store import ACTIVE
 
 
@@ -73,7 +74,7 @@ class ReviewDialog(QDialog):
         folders = paragraph(scope)
         folders.setToolTip(scope)
         folders.setMaximumHeight(50)
-        table = QTreeWidget()
+        table = ItemTree()
         table.setRootIsDecorated(False)
         table.setUniformRowHeights(True)
         table.setHeaderLabels(["本次处理", "论文标题", "作者", "日期", "所属分类", "条目键"])

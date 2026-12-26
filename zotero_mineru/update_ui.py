@@ -7,14 +7,14 @@ import os
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QCheckBox, QFormLayout, QGroupBox, QHBoxLayout, QMessageBox, QProgressBar
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QMessageBox, QProgressBar
 
 from . import __version__, updates
-from .design import button, label
+from .design import SettingsGroup, Switch, button, label
 from . import engine_updates as engines
 
 
-class UpdateBox(QGroupBox):
+class UpdateBox(SettingsGroup):
     checked_engine = Signal(object, str, bool)
     result = Signal(str, object)
     progress = Signal(int)
@@ -42,9 +42,9 @@ class UpdateBox(QGroupBox):
         for widget in (self.status, self.plugin):
             widget.setTextFormat(Qt.TextFormat.PlainText)
             widget.setWordWrap(True)
-        self.auto = QCheckBox("每天首次启动时检查主程序和插件更新")
+        self.auto = Switch("每天首次启动时检查主程序和插件更新")
         self.auto.setChecked(self.config.data["check_updates"])
-        self.fetch = QCheckBox("自动下载新版安装包，安装前仍需确认")
+        self.fetch = Switch("自动下载新版安装包，安装前仍需确认")
         self.fetch.setChecked(self.config.data["download_updates"])
         self.fetch.setEnabled(self.auto.isChecked())
         self.auto.toggled.connect(self.fetch.setEnabled)

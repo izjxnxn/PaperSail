@@ -264,8 +264,8 @@ class Engine(threading.Thread):
             keys = set(requested) & visible
             from .summarizer import request_meta
             if table == "translations" and self.settings.get("llm_provider"):
-                from .translation import translation_model
-                approval = {"destination": list(translation_model(self.settings))}
+                from .translation import translation_destination
+                approval = {"destination": translation_destination(self.settings)}
             else:
                 approval = request_meta(self.settings)
             restored = self.store.retry_failed(table, keys, approval=approval)

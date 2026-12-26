@@ -1,19 +1,22 @@
-# 文舟 PaperSail 2.8.15 · MinerU 批量上传与长文档拆分
+# 文舟 PaperSail 2.9.0 · 本地 AI Agent 与新版桌面界面
 
-[下载安装版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/PaperSail-2.8.15-Setup-x64.exe) · [下载便携版](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/PaperSail-2.8.15-Portable-x64.zip) · [桥接 2.3.6](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/mineru-zotero-bridge.xpi) · [SHA-256](https://github.com/izjxnxn/PaperSail/releases/download/v2.8.15/SHA256SUMS.txt)
+[Windows x64 安装版](https://github.com/izjxnxn/PaperSail/releases/download/v2.9.0/PaperSail-2.9.0-Setup-x64.exe) · [便携版](https://github.com/izjxnxn/PaperSail/releases/download/v2.9.0/PaperSail-2.9.0-Portable-x64.zip) · [桥接插件 2.3.6](https://github.com/izjxnxn/PaperSail/releases/download/v2.9.0/mineru-zotero-bridge.xpi) · [SHA-256](https://github.com/izjxnxn/PaperSail/releases/download/v2.9.0/SHA256SUMS.txt)
 
-## 本版变化
+## 用本机已有的 Agent 阅读和翻译论文
 
-- **批量并发上传**　在“设置 → MinerU 云端解析”中设置并发文献数，默认 20 篇，可选 1～50 篇。相同解析选项的文献一起申请上传链接，每批最多 50 份文件。云端排队和实际解析速度由 MinerU 决定。
-- **长文档自动拆分**　PDF 超过 200 页或 200 MB 时，在本机拆成每份最多 160 页的独立文件。仍超限时继续按页拆分，原件保持不变。全部解析完成后，按原始页序合并成一个 Markdown 附件。跨段表格和公式请对照原文复核。
-- **断点恢复与凭证提醒**　上传响应丢失时先核对云端进度。解析失败可单独重试失败分段。Token 过期时暂停提交并提示前往官网更换。请使用原账号的新 Token，保存后再继续。
+1. 打开「设置 → 本地 AI Agent」，核对豆包工作（Doubao CLI）、Codex 或 DeepSeek Harness 的安装位置与登录状态。
+2. 在「AI 论文总结」和「双语翻译」中分别选择调用方式，点击「获取模型」，选择模型和推理强度，保存设置。推理强度由 Agent 自身的参数控制。旧版 API 和 Ollama 配置继续可用。
+3. 在文献列表中勾选一篇论文，点击「AI 总结」或「双语 PDF」。使用本机 CLI 仍可能向云端发送论文内容、使用账号额度并保存会话，请确认资料允许发送。
 
-## 从旧版本升级
+## 阅读和排版
 
-1. 先等待任务结束，备份文舟数据目录和外部输出。请继续使用原 Windows 账户和原数据目录，以保留配置、密钥、插件配对和历史任务。
-2. 有更新入口的版本可使用“设置 → 关于与更新 → 检查更新”。也可从托盘退出旧版后直接运行安装包。便携版请完整解压到新目录。无需逐版安装。
-3. 首次迁移前自动备份，升级后请核对服务配置、并发数、输出路径和历史记录。旧版不能直接打开升级后的任务库。桥接仍为 2.3.6，翻译引擎仍为 BabelDocWorker 2.8.8，已有用户无需重装。
+- 新增「文件精读」。初稿和独立复核均校验全文分段、图片读取记录及必要的 PDF 页码。DeepSeek Harness 当前只支持无图精读。
+- 同篇论文的翻译与总结分别复用会话。不同论文独立处理。上下文用满后提供原文材料给新会话。
+- 加强段落编号和公式占位符校验。标记数量不一致时，仅要求 Agent 在同一会话中重新翻译该批一次。复查仍然失败时停止排版，避免挂载未完成的译稿。修复部分插图中旋转文字遗漏的问题。
+- 新界面支持调整侧栏宽度，提供跟随系统、浅色和深色外观，改善高 DPI 下的导航与设置布局。
 
-适用于 Windows 10 / 11 x64 和 Zotero 个人文库。安装版与便携版均包含桥接和翻译引擎包，任选其一。Windows 程序未数字签名。
+## 升级与使用限制
 
-[完整使用手册](https://github.com/izjxnxn/PaperSail/blob/v2.8.15/使用说明.md) · [旧版升级与数据备份](https://github.com/izjxnxn/PaperSail/blob/v2.8.15/README.md#upgrade-285)
+使用原 Windows 账户和原数据目录。升级前备份文库、输出文件和任务数据。退出旧版后安装，或将便携版解压到新目录。沿用桥接插件 2.3.6 和 BabelDocWorker 2.8.8。
+
+豆包工作在长文翻译中曾出现响应流中断。建议先处理一篇并核对图表、术语及公式。对保密论文请遵循所在机构的数据使用要求。第三方 Agent 需要自行安装并登录。

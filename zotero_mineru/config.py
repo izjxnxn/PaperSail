@@ -71,6 +71,7 @@ DEFAULTS = {
     "resume_switch": False,
     # AI 论文总结：服务商、各服务商的接口地址与模型（API Key 另行加密保存）。
     "llm_provider": "deepseek", "llm_bases": {}, "llm_models": {},
+    "summary_agent": "", "translate_agent": "", "agent_paths": {}, "agent_models": {}, "agent_efforts": {},
     "summary_language": "zh", "summary_auto": False, "summary_note": True,
     # deep: 逐段精读全文 → 综合撰写 → 核对补全；quick: 单次通读。
     # 0 = 自动：不自行限制输入/输出长度，按模型上下文与输出上限处理；超长论文才分段（每段 summary_part_tokens）。

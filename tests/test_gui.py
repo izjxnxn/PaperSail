@@ -10,7 +10,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QMessageBox, QScrollArea, QSpinBox, QTreeWidget
@@ -70,6 +70,9 @@ class CheckboxTests(unittest.TestCase):
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive(), "background thread did not stop before closing the test database")
         self.window.store.close()
+        # Closed test windows must not be repolished by the next application's theme change.
+        self.window.deleteLater()
+        APP.sendPostedEvents(self.window, QEvent.Type.DeferredDelete)
 
     def wait(self, predicate, seconds=15):
         end = time.monotonic() + seconds
@@ -82,6 +85,102 @@ class CheckboxTests(unittest.TestCase):
 
     def row(self, key):
         return next(n for n, r in enumerate(self.window._rows) if r["key"] == key)
+
+    def test_independent_agent_choices_and_rescan(self):
+        from zotero_mineru.agent_discovery import Installation
+        w = self.window
+        panel = w.agent_panel
+        self.wait(panel.scan_btn.isEnabled)
+        self.assertEqual((w.summary_agent.currentData(), w.translate_agent.currentData()), ("", ""))
+        self.assertEqual(w.summary_agent.count(), 4)
+        candidates = []
+        for n in (1, 2):
+            exe = self.root / str(n) / "codex.exe"
+            exe.parent.mkdir()
+            exe.touch()
+            candidates.append(Installation(str(exe), "test"))
+        cli = panel.fields["codex"][0]
+        cli.setEditText(candidates[1].path)
+        panel.populate(({"codex": candidates}, set()))
+        self.assertEqual(cli.currentIndex(), 1)
+        w.summary_agent.setCurrentIndex(w.summary_agent.findData("codex"))
+        self.assertTrue(w.llm_provider.isHidden())
+        self.assertTrue(w.summary_vision.isEnabled())
+        self.assertFalse(w.translate_qps.isHidden())
+        w.translate_agent.setCurrentIndex(w.translate_agent.findData("dsh"))
+        self.assertTrue(w.translate_qps.isHidden())
+        exe = self.root / "dsh.exe"
+        exe.touch()
+        panel.fields["dsh"][0].setEditText(str(exe))
+        self.assertTrue(w.save_settings())
+        saved = Config(w.config.home).data
+        self.assertEqual((saved["summary_agent"], saved["translate_agent"]), ("codex", "dsh"))
+        self.assertEqual(saved["agent_paths"]["codex"], candidates[1].path)
+        w.summary_agent.setCurrentIndex(w.summary_agent.findData("doubao"))
+        self.assertFalse(w.summary_vision.isEnabled())
+        db = self.root / "doubao.exe"
+        db.touch()
+        panel.fields["doubao"][0].setEditText(str(db))
+        w.translate_agent.setCurrentIndex(w.translate_agent.findData("doubao"))
+        from zotero_mineru.agent_ui import ModelInfo
+        from zotero_mineru.clients import ServiceError
+        models = [ModelInfo("seed-2-2-preview", "豆包 2.2 Turbo", True, ("low", "medium", "high"), "high"),
+                  ModelInfo("person-kimi-k3-2-flash", "Kimi K3.2 Flash", False, ("low", "high", "max"), "high")]
+        panel.populate_models(panel.profile("doubao"), models)
+        self.assertEqual(w.summary_models.model.count(), 3)
+        self.assertFalse(w.summary_models.effort.isEnabled())
+        w.summary_models.model.setCurrentIndex(1)
+        w.translate_models.model.setCurrentIndex(2)
+        summary, translate = w.summary_models.effort, w.translate_models.effort
+        self.assertEqual([summary.itemData(i) for i in range(summary.count())], ["", "low", "medium", "high"])
+        self.assertEqual([translate.itemData(i) for i in range(translate.count())], ["", "low", "high", "max"])
+        self.assertIn("高", translate.itemText(0))
+        translate.setCurrentIndex(3)
+        summary.setCurrentIndex(2)
+        panel.updated.emit()
+        self.assertEqual((summary.currentData(), translate.currentData()), ("medium", "max"))
+        self.assertEqual(panel.profile("doubao", "summary").model, "seed-2-2-preview")
+        self.assertTrue(w.save_settings())
+        from zotero_mineru.agent_discovery import spec
+        saved = Config(w.config.home).data
+        self.assertEqual(spec(saved, "summary").model, "seed-2-2-preview")
+        self.assertEqual(spec(saved, "translate").model, "person-kimi-k3-2-flash")
+        self.assertEqual(spec(saved, "summary").effort, "medium")
+        self.assertEqual(spec(saved, "translate").effort, "max")
+        w.summary_depth.setCurrentIndex(w.summary_depth.findData("files"))
+        self.assertTrue(w.summary_vision.isHidden())
+        self.assertTrue(w.vision_max.isEnabled())
+        self.assertTrue(w.budget.isHidden())
+        self.assertTrue(w.save_settings())
+        self.assertEqual(Config(w.config.home).data["summary_depth"], "files")
+        panel.populate_models(panel.profile("doubao"), [models[0], ModelInfo(models[1].key, "Flash", False, ("low",), "low")])
+        self.assertIn("不可用", translate.currentText())
+        with self.assertRaises(ServiceError):
+            panel.check_profile(panel.profile("doubao", "translate"))
+        panel.populate_models(panel.profile("doubao"), models)
+        w.summary_models.model.setCurrentIndex(2)
+        self.assertEqual(summary.currentData(), "")
+        w.summary_agent.setCurrentIndex(w.summary_agent.findData("dsh"))
+        panel.populate_models(panel.profile("dsh"), [ModelInfo("account:pro", "Pro", True, ("off", "max"), "max")])
+        w.summary_models.model.setCurrentIndex(1)
+        self.assertFalse(summary.isHidden())
+        summary.setCurrentIndex(1)
+        self.assertEqual(panel.profile("dsh", "summary").effort, "off")
+        w.summary_agent.setCurrentIndex(0)
+        self.assertEqual(w.summary_depth.currentData(), "deep")
+        self.assertEqual(w.summary_depth.findData("files"), -1)
+        self.assertFalse(w.budget.isHidden())
+        self.assertFalse(w.llm_provider.isHidden())
+        self.assertEqual(w.translate_agent.currentData(), "doubao")
+        self.assertEqual(w.translate_models.model.currentData(), "person-kimi-k3-2-flash")
+        previous = panel.profile("doubao")
+        panel.busy.add("doubao")
+        panel.fields["doubao"][0].setEditText(str(self.root / "new" / "doubao.exe"))
+        self.assertFalse(w.translate_models.load.isEnabled())
+        self.assertEqual(translate.currentData(), "max")
+        panel.populate_models(previous, [ModelInfo("stale", "old", False, (), "")])
+        self.assertTrue(w.translate_models.load.isEnabled())
+        self.assertEqual(w.translate_models.model.findData("stale"), -1)
 
     def test_theme_override_tracking_and_persistence(self):
         w = self.window
@@ -100,6 +199,83 @@ class CheckboxTests(unittest.TestCase):
                 self.assertEqual(w.selected_collections(), ["COLLECT1"])
         finally:
             w.theme.setCurrentIndex(w.theme.findData("light"))
+
+    def test_quick_appearance_and_navigation_with_unsaved_changes(self):
+        w = self.window
+        w.show()
+        w.theme.setCurrentIndex(w.theme.findData("system"))
+        APP.styleHints().colorSchemeChanged.emit(Qt.ColorScheme.Light)
+        w.paper_search.setText("Legacy")
+        w.token.setText("pending edits")
+        for page in (0, 1, 2, 3):
+            w.nav_buttons[page].click()
+            APP.processEvents()
+            self.assertEqual(w.sidebar_pages.currentIndex(), page)
+            self.assertEqual(w.breadcrumb.text(), w.tabs.tabText(page))
+            self.assertTrue(w.theme_button.isVisible())
+            QTest.mouseClick(w.theme_button, Qt.MouseButton.LeftButton)
+            expected = "light" if page % 2 else "dark"
+            self.assertEqual(w.theme.currentData(), expected)
+            self.assertEqual(APP.property("paperSailTheme"), expected)
+            self.assertEqual(w.theme_button.property("glyph"), "moon" if page % 2 else "sun")
+        self.assertEqual(w.paper_search.text(), "Legacy")
+        self.assertEqual(w.token.text(), "pending edits")
+        self.assertEqual(Config(w.config.home).token, "test-token")
+        self.assertEqual(Config(w.config.home).data["theme"], "system")
+
+    def test_settings_switches_and_compact_sidebar(self):
+        w = self.window
+        w.resize(980, 610)
+        w.show()
+        w.nav_buttons[2].click()
+        APP.processEvents()
+        for mode in ("dark", "light"):
+            w.theme.setCurrentIndex(w.theme.findData(mode))
+            APP.processEvents()
+            side = w.sidebar_pages.currentWidget()
+            self.assertTrue(side.rect().contains(w.theme.geometry()))
+            self.assertGreater(w.theme.y(), w.settings_links[-1].geometry().bottom())
+            for link in w.settings_links:
+                self.assertTrue(link.isVisible())
+                self.assertTrue(side.rect().contains(link.geometry()))
+            before = w.ocr.isChecked()
+            QTest.mouseClick(w.ocr, Qt.MouseButton.LeftButton, pos=QPoint(w.ocr.width()-12, w.ocr.height()//2))
+            self.assertNotEqual(w.ocr.isChecked(), before)
+            QTest.keyClick(w.ocr, Qt.Key.Key_Space)
+            self.assertEqual(w.ocr.isChecked(), before)
+            self.assertFalse(w.grab().isNull())
+
+    def test_screen_fit_and_visible_selection_across_focus_changes(self):
+        from zotero_mineru.design import color
+        w = self.window
+        for width, height, zoom in ((1920, 1080, 2), (2560, 1440, 1.75), (3840, 2160, 1.5)):
+            available = QSize(round(width/zoom), round(height/zoom)-48)
+            size = w.initial_size(available)
+            self.assertGreaterEqual(size.width(), w.minimumWidth())
+            self.assertGreaterEqual(size.height(), w.minimumHeight())
+            self.assertLessEqual(size.width(), available.width())
+            self.assertLessEqual(size.height()+40, available.height())
+        w.resize(w.minimumSize())
+        w.show()
+        APP.processEvents()
+        self.assertTrue(w.tree.viewport().height() > 0)
+        self.click_category(w._folder_nodes["COLLECT1"])
+        w.table.setCurrentIndex(w.paper_model.index(0, 1))
+        w.paper_search.setFocus()
+        for mode in ("dark", "light"):
+            w.theme.setCurrentIndex(w.theme.findData(mode))
+            APP.processEvents()
+            for view in (w.tree, w.table):
+                rect = view.visualRect(view.currentIndex())
+                image = view.viewport().grab().toImage()
+                ratio = image.devicePixelRatio()
+                y = round(rect.center().y()*ratio)
+                self.assertEqual(image.pixelColor(round(3*ratio), y).name(), color("selection"))
+                self.assertEqual(image.pixelColor(0, y).name(), color("blue"))
+        w.nav_buttons[2].click()
+        APP.processEvents()
+        self.assertGreater(w.sidebar_pages.currentWidget().verticalScrollBar().maximum(), 0)
+        self.assertTrue(w.nav_buttons[0].isVisible())
 
     def prepare_categories(self):
         w = self.window
