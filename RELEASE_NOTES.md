@@ -1,28 +1,23 @@
-# 文舟 PaperSail 3.0.0 · 论文译审、多格式导出与扫描件翻译
+# 文舟 PaperSail 3.1.0 · 并行总结、论文看图与宽屏布局
 
-[Windows x64 安装版](https://github.com/izjxnxn/PaperSail/releases/download/v3.0.0/PaperSail-3.0.0-Setup-x64.exe) · [便携版](https://github.com/izjxnxn/PaperSail/releases/download/v3.0.0/PaperSail-3.0.0-Portable-x64.zip) · [Zotero 桥接 2.3.6](https://github.com/izjxnxn/PaperSail/releases/download/v3.0.0/mineru-zotero-bridge.xpi) · [SHA-256 校验值](https://github.com/izjxnxn/PaperSail/releases/download/v3.0.0/SHA256SUMS.txt)
+[Windows x64 安装版](https://github.com/izjxnxn/PaperSail/releases/download/v3.1.0/PaperSail-3.1.0-Setup-x64.exe) · [便携版](https://github.com/izjxnxn/PaperSail/releases/download/v3.1.0/PaperSail-3.1.0-Portable-x64.zip) · [Zotero 桥接 2.3.7](https://github.com/izjxnxn/PaperSail/releases/download/v3.1.0/mineru-zotero-bridge.xpi) · [SHA-256 校验值](https://github.com/izjxnxn/PaperSail/releases/download/v3.1.0/SHA256SUMS.txt)
 
-## 逐段对照原文，修改后直接导出
+## 多篇论文同时阅读
 
-从「文献与任务」右上角打开本地 PDF，或右键文献选择「译审与导出」。普通电子论文可用 MinerU 解析，扫描件可选 OCR。已有对应的 MinerU ZIP 或 JSON 时可直接导入。
+在「设置 → AI 论文总结 → 并行阅读论文数」选择 **1～200 篇，默认 20 篇**。使用模型 API 时，每篇论文有独立的正文、图片、请求和进度。同一篇的分段阅读、撰写和复核仍按顺序进行。并行数不会改变所选模型、提示词和字数上限。本地 Agent 仍逐篇处理。
 
-- 按原文页码、图表、公式或关键词定位。可校正识别结果、编辑译文、撤销修改，按页或按段重译。
-- 维护和合并 CSV 术语库。调整字号后可离线重新排版，无需重新请求翻译。
-- 导出双语 HTML、可编辑 Word、双语 PDF、中文 PDF、Markdown、TXT 和 JSON。HTML 可切换原文、中文与双语视图。
-- 提高公式上下标、导数点、长根号、图表说明及多栏续句的保留度。优化密集表格字号，并对表格数值和行内公式标记进行检查。
+可只取消排队任务，也可停止全部阅读。已发出的请求可能计费，取消后返回的旧结果不会覆盖重新排队的任务。并行数是本机调度上限。遇到服务限流、网络超时或内存紧张时，请调低并行数。
 
-## 常规双语 PDF
+## 图片、写入和宽屏
 
-转换、翻译与精读共用选定的原文附件。新增指定页试译、原文侧链接恢复、可选简单表格翻译及翻译质量报告。按页试译不写回文库。
+- 新配置默认开启看图，每篇最多 30 张，可调整。升级保留原来的开关和上限。使用 DeepSeek 官方 API 看图可选 [deepseek-flash](https://api-docs.deepseek.com/zh-cn/guides/vision/)。开始前请确认论文和图片允许发送给所选服务，留意图片用量和费用。
+- 总结附件、可选笔记和索引依次写入。桥接 2.3.7 在写入前核对原文附件归属。若笔记写入失败，新建的卡片附件移入回收站，重试可复用本地卡片。
+- 工作区与顶栏随窗口展开，分类栏可手动调整，长标题在宽屏上有更多显示空间。
 
 ## 从旧版升级
 
-请先备份数据并从托盘退出旧版。使用原 Windows 账户和原数据目录运行安装版，或把便携版完整解压到新目录。旧版无法直接打开迁移后的任务库。
+请等任务结束，备份数据并从托盘退出旧版。使用原 Windows 账户和原数据目录运行安装版，或把便携版完整解压到新目录。旧版无法直接打开迁移后的任务库。
 
-Zotero 桥接保持 2.3.6。常规双语 PDF 请在「设置 → 关于与更新」中启用或升级到随附的 BabelDocWorker 2.9.1，内含 BabelDOC 0.8.2。首次使用可能需要另行下载模型和字体。Windows 安装程序及应用未进行代码签名，下载后请核对 SHA-256。
+请在 Zotero 中更新至桥接 2.3.7，并在文舟「设置 → 关于与更新」中核对。翻译引擎仍为 BabelDocWorker 2.9.1。Windows 安装程序及应用未进行代码签名，下载后请核对 SHA-256。
 
-## 使用前请留意
-
-译审翻译使用已配置的模型 API。云端解析和 OCR 会上传 PDF，远程翻译会发送有关文字、术语和上下文，请确认材料允许外发并留意服务额度。常规双语 PDF 仍支持本地 Agent。
-
-Word 会重新分页。低清扫描件、复杂多行积分和带重音的人名仍可能存在识别偏差，请对照 PDF 原页核实。图内文字与参考文献可能保留原文。分享导出文件前请检查其中的原文、插图和编辑历史。
+并行测试使用模拟模型和合成论文，另在独立的 Zotero 11 文库验证了导入和链接写入。测试不代表真实模型的吞吐量或读图准确率。请对照原文核实数值、公式和图表。

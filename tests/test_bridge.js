@@ -128,6 +128,16 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
 
     // An AI summary card is attached beside the Markdown (it is not "a second Markdown"), with an optional note.
     const summaryRequest = { ...attach, kind: "summary", file: summary, title: "SUM_Liu 等_Title", note_html: "<h1>卡片</h1>" };
+    summaryRequest.markdown_key = body(results[0]).key;
+    assert.equal((await bridge.handle(request({ ...summaryRequest, markdown_key: "LEGACY02" })))[0], 400);
+    assert.equal((await bridge.handle(request({ ...summaryRequest, source_key: "MISSING1" })))[0], 400);
+    // A failed note write must not leave a live card that makes retry skip the note.
+    const saveNote = context.Zotero.Item.prototype.saveTx;
+    context.Zotero.Item.prototype.saveTx = async () => { throw new Error("note write failed"); };
+    assert.equal((await bridge.handle(request(summaryRequest)))[0], 400);
+    assert.equal([...items.values()].filter(i => !i.deleted && i.parentID === parent.id && bridge.isSummary(i)).length, 0);
+    assert.equal(notes.length, 0);
+    context.Zotero.Item.prototype.saveTx = saveNote;
     result = await bridge.handle(request(summaryRequest));
     assert.equal(body(result).skipped, false);
     assert.equal(body(result).note_key, "NOTE0001");

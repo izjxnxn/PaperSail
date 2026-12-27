@@ -24,11 +24,11 @@ from PySide6.QtWidgets import (
 from . import __version__, updates
 from .update_ui import UpdateBox
 from .clients import ServiceError, ZoteroClient, file_url_to_path
-from .config import BRIDGE_TRANSLATION_PROTOCOL, Config, mineru_limit
+from .config import BRIDGE_TRANSLATION_PROTOCOL, MAX_SUMMARY_CONCURRENCY, Config, mineru_limit, summary_limit
 from .engine import Engine
 from .paper_model import (CHILD_ROLE, HEADERS, PAPER_ROLE, PROGRESS_ROLE, SUMMARY_COLUMN,
                           PaperModel, translation_percent)
-from .design import (NAME, ItemTree, PaperDelegate, PaperTable, SailMark, SettingsGroup, SettingsPage, Switch,
+from .design import (NAME, CollectionTitle, ItemTree, PaperDelegate, PaperTable, SailMark, SettingsGroup, SettingsPage, Switch,
                      app_icon, apply_theme, button, color, icon, label, panel, search_box)
 from .llm import PROVIDERS
 from .agent_discovery import spec
@@ -102,6 +102,7 @@ HELP = """
 <li>在 <b>设置 → 本地 AI Agent</b> 核对 Codex、豆包工作或 DeepSeek Harness 的命令行入口并测试调用。
 分别在 <b>AI 论文总结</b> 和 <b>双语翻译</b> 选择调用方式。Agent 可能联网并消耗账号额度。仅 Codex 接入了看图。</li>
 <li>使用模型服务时，在 <b>设置 → AI 论文总结</b> 选择 API 服务商或本机 Ollama，按需填写 API Key 和模型，点“测试连接”。研究综述和追踪继续使用模型服务。</li>
+<li>模型 API 默认同时阅读 20 篇，可设为 1～200 篇。每篇独立阅读和复核。默认向支持视觉的模型发送论文图片，可在设置中关闭。</li>
 <li>勾选已有 Markdown 的论文，点 <b>AI 总结</b>。也可勾选“PDF 转换为 Markdown 后自动生成 AI 总结”。</li>
 <li>默认 <b>精读全文</b>：整篇论文一次交给模型逐节精读并撰写卡片 → 再次阅读全文逐项核对、补全。输入和输出长度默认不限制；
 只有论文超过模型上下文长度时才自动分段精读。
@@ -193,6 +194,13 @@ class Window(QMainWindow):
         self.selection_timer.setSingleShot(True)
         self.selection_timer.setInterval(900)
         self.selection_timer.timeout.connect(self.scan)
+        # Many reads can advance together. Coalesce refreshes without delaying individual cards.
+        self.summary_refresh = QTimer(self)
+        self.summary_refresh.setSingleShot(True)
+        self.summary_refresh.timeout.connect(lambda: self.engine.command("publish"))
+        self.summary_scan = QTimer(self)
+        self.summary_scan.setSingleShot(True)
+        self.summary_scan.timeout.connect(lambda: self.engine.command("scan"))
         self.setWindowTitle(f"{NAME}  {__version__}")
         self.setWindowIcon(app_icon())
         self.setMinimumSize(928, 440)
@@ -265,14 +273,23 @@ class Window(QMainWindow):
             return
         width, height = self.width(), self.height()
         compact = height < 600 or width < 980
-        gutter = max(10 if compact else 18, (width - 1684)//2)
+        gutter = 10 if compact else min(28, max(18, round(width * .01)))
         self.workspace_layout.setContentsMargins(gutter, 8 if compact else 18, gutter, 0)
         self.header_layout.setContentsMargins(gutter+5, 6 if compact else 12, gutter+6, 6 if compact else 12)
         self.main_splitter.setHandleWidth(12 if compact else 20)
-        self.sidebar.setMaximumWidth(198 if width < 980 else 440)
+        # Keep space for the title, counter and action buttons when restoring a wide sidebar.
+        usable = width - 2 * gutter - self.main_splitter.handleWidth()
+        self.sidebar.setMaximumWidth(198 if width < 980 else min(440, usable - 680))
+        preferred = self._sidebar_width or min(360, max(220, round(width * .15)))
+        side = min(preferred, self.sidebar.maximumWidth())
+        self.main_splitter.setSizes([side, usable - side])
+        self.paper_search.setMaximumWidth(min(560, max(360, width // 4)))
         self.workspace_title.setVisible(height >= 540)
         self.sidebar.layout().setSpacing(1 if height < 540 else 4)
         self.logs.setMaximumHeight(64 if height < 550 else 128)
+
+    def _remember_sidebar_width(self, position, index):
+        self._sidebar_width = self.sidebar.width()
 
     def _build(self):
         shell, layout = panel("shell", (0, 0, 0, 0))
@@ -337,7 +354,8 @@ class Window(QMainWindow):
         navigation.addWidget(self.sidebar_pages, 1)
         splitter.addWidget(side)
         splitter.addWidget(self.tabs)
-        splitter.setSizes([220, 1020])
+        self._sidebar_width = None
+        splitter.splitterMoved.connect(self._remember_sidebar_width)
         splitter.setStretchFactor(1, 1)
         content.addWidget(splitter)
         self.main_splitter, self.header_layout, self.workspace_layout = splitter, bar, content
@@ -439,7 +457,7 @@ class Window(QMainWindow):
         right, rl = panel("panel", (19, 17, 19, 8))
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(5, 3, 4, 2)
-        self.list_title = label("文献列表", "section")
+        self.list_title = CollectionTitle("文献列表")
         toolbar.addWidget(self.list_title)
         self.total_label = label("0", "count")
         self.total_label.setFixedHeight(23)
@@ -467,7 +485,6 @@ class Window(QMainWindow):
         layout.addLayout(toolbar)
         options = QHBoxLayout()
         self.paper_search = search_box("搜索论文、作者或文件名", self.apply_row_filter)
-        self.paper_search.setMaximumWidth(360)
         self.paper_search.setMinimumWidth(175)
         options.addWidget(self.paper_search, 2)
         options.addStretch(1)
@@ -911,6 +928,13 @@ class Window(QMainWindow):
         model_row.addWidget(fetch)
         model_row.addWidget(test)
         form.addRow("模型", model_row)
+        self.summary_concurrency = NumberBox()
+        self.summary_concurrency.setRange(1, MAX_SUMMARY_CONCURRENCY)
+        self.summary_concurrency.setSuffix(" 篇")
+        self.summary_concurrency.setMaximumWidth(220)
+        self.summary_concurrency.setToolTip("默认 20 篇，可设为 1～200 篇。各篇独立阅读，同一篇按顺序处理。"
+                                            "并发越高，占用的内存、带宽和单位时间内消耗的额度越多。")
+        form.addRow("并行阅读论文数", self.summary_concurrency)
         self.summary_depth = ChoiceBox()
         self.summary_depth.addItem("精读全文：完整阅读全文撰写 → 再次阅读全文逐项核对补全（推荐）", "deep")
         self.summary_depth.addItem("快速通读：完整阅读全文，一次写成（省 token）", "quick")
@@ -984,7 +1008,7 @@ class Window(QMainWindow):
                 form.setRowVisible(control, not files)
             form.setRowVisible(self.vision_max, not files or key != "dsh")
             form.setRowVisible(self.summary_models, bool(key))
-            for control in (self.llm_provider, base_row, key_row, model_row, self.max_output):
+            for control in (self.llm_provider, base_row, key_row, model_row, self.summary_concurrency, self.max_output):
                 form.setRowVisible(control, not key)
             self.summary_vision.setEnabled(key in ("", "codex"))
             self.vision_max.setEnabled(files or (self.summary_vision.isEnabled() and self.summary_vision.isChecked()))
@@ -1302,6 +1326,12 @@ class Window(QMainWindow):
         return (f"{name}\n{profile.path}\n请确认程序可信。内容可能发往云端、消耗账号额度并保留会话。"
                 f"{cost}\n{sessions}\n")
 
+    def _summary_notice(self):
+        if self.summary_agent.currentData():
+            return self._agent_notice("summary")
+        images = f"每篇最多发送 {self.vision_max.value()} 张论文图片。" if self.summary_vision.isChecked() else "只发送文字。"
+        return f"最多同时阅读 {self.summary_concurrency.value()} 篇。{images}费用按服务商计费。"
+
     def generate_summaries(self):
         if not self.checked_rows() and self.selected_collections():
             self._request_review("summary")
@@ -1324,36 +1354,35 @@ class Window(QMainWindow):
         answer = QMessageBox.question(self, "生成 AI 总结",
             f"将用 {name} {'精读' if deep else '通读'} {len(rows)} 篇论文的全文并生成总结卡片。\n\n"
             + ("精读模式每篇完整阅读全文两次，分别撰写和核对。" if deep else "")
-            + (self._agent_notice("summary", include_name=False) if key else "费用按服务商计费。") + "确定开始吗？")
+            + (self._agent_notice("summary", include_name=False) if key else self._summary_notice()) + "确定开始吗？")
         if answer == QMessageBox.StandardButton.Yes and self.save_settings():
             self.summarizer.command("enqueue", [(r["key"], r["title"]) for r in rows])
 
     def stop_summaries(self):
         """Confirm what to stop, then stop it at once (the summary thread may still be waiting for the model)."""
-        jobs = self.store.summaries()
-        reading = self.summarizer.reading if jobs.get(self.summarizer.reading, {}).get("stage") == "queued" else ""
-        queued = sum(1 for key, job in jobs.items() if job["stage"] == "queued" and key != reading)
+        jobs = self.store.queued_summaries()
+        reading = [jobs[k] for k in self.summarizer.progress() if k in jobs]
+        queued = len(jobs) - len(reading)
         if not reading and not queued:
             QMessageBox.information(self, "停止 AI 总结", "当前没有排队或正在阅读的 AI 总结。")
             return
-        choice = self._ask_stop(jobs[reading]["title"] if reading else "", queued)
+        choice = self._ask_stop(reading[0] if len(reading) == 1 else len(reading), queued)
         if choice:
             count = self.summarizer.cancel(current=choice == "all")
             parts = [f"已取消排队中的 {count} 篇 AI 总结"] if count else []
             if reading:
-                parts.append("正在阅读的一篇已停止" if choice == "all" else "正在阅读的一篇写完后结束")
+                parts.append(f"正在阅读的 {len(reading)} 篇" + ("已停止" if choice == "all" else "写完后结束"))
             self.statusBar().showMessage("，".join(parts), 20000)
 
-    def _ask_stop(self, title: str, queued: int) -> str:
-        """'queue' (drop the queue), 'all' (also the paper being read) or '' (keep going)."""
-        lines = ([f"正在阅读：《{title[:60]}》"] if title else []) + ([f"排队中：{queued} 篇"] if queued else [])
+    def _ask_stop(self, title: str | int, queued: int) -> str:
+        active = f"《{title[:60]}》" if isinstance(title, str) else f"{title} 篇"
+        lines = (["正在阅读 " + active] if title else []) + ([f"排队中 {queued} 篇"] if queued else [])
         notes = []
         if title and queued:
-            notes += ["只取消排队：正在阅读的这篇会写完并加入 Zotero。",
-                      "全部停止：这篇也立即停止，不再调用大模型（已发出的这一次请求无法收回，仍会计费）。"]
-        elif title:
-            notes.append("停止后这篇不再调用大模型（已发出的这一次请求无法收回，仍会计费）。")
-        notes.append("已完成的总结不受影响；之后勾选论文、点“生成 AI 总结”即可重新排队。")
+            notes.append("只取消排队时，正在阅读的论文会写完并加入 Zotero。")
+        if title:
+            notes.append("全部停止后不再调用模型。已发出的请求无法撤回，仍可能计费。")
+        notes.append("已完成的总结不受影响。之后可勾选论文重新生成。")
         box = QMessageBox(QMessageBox.Icon.Question, "停止 AI 总结", "\n".join(lines), parent=self)
         box.setInformativeText("\n".join(notes))
         choices = []
@@ -1361,7 +1390,7 @@ class Window(QMainWindow):
             choices.append((box.addButton(f"只取消排队（{queued} 篇）" if title else f"取消排队（{queued} 篇）",
                                           QMessageBox.ButtonRole.AcceptRole), "queue"))
         if title:
-            choices.append((box.addButton("全部停止" if queued else "停止这一篇", QMessageBox.ButtonRole.DestructiveRole), "all"))
+            choices.append((box.addButton("全部停止", QMessageBox.ButtonRole.DestructiveRole), "all"))
         keep = box.addButton("不停止", QMessageBox.ButtonRole.RejectRole)
         box.setDefaultButton(keep)
         box.setEscapeButton(keep)
@@ -1433,6 +1462,7 @@ class Window(QMainWindow):
         self._show_llm(self.llm_provider.currentData())
         self.summary_language.setCurrentIndex(max(0, self.summary_language.findData(d["summary_language"])))
         self.part_tokens.setValue(d["summary_part_tokens"])
+        self.summary_concurrency.setValue(summary_limit(d.get("summary_concurrency")))
         self.max_words.setValue(d["summary_max_words"])
         self.budget.setValue(d["summary_budget"])
         self.max_output.setValue(d["summary_max_output"])
@@ -1526,7 +1556,8 @@ class Window(QMainWindow):
                 "summary_budget": self.budget.value(), "summary_max_output": self.max_output.value(),
                 "summary_max_words": self.max_words.value(),
                 "summary_auto": self.summary_auto.isChecked(), "summary_note": self.summary_note.isChecked(),
-                "summary_vision": self.summary_vision.isEnabled() and self.summary_vision.isChecked(),
+                "summary_concurrency": self.summary_concurrency.value(),
+                "summary_vision": self.summary_vision.isChecked(),
                 "summary_vision_max": self.vision_max.value()})
             self.config.data.update({
                 "translate_provider": self.translate_provider.currentData(),
@@ -1611,7 +1642,7 @@ class Window(QMainWindow):
         batch = ZoteroClient.scope_keys(selected, include, self._collections)
         key = self._browse_key
         title = self._folder_nodes[key].data(0, Qt.ItemDataRole.AccessibleTextRole) if key else "文献列表"
-        self.list_title.setText(self.list_title.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 176))
+        self.list_title.setText(title)
         self.list_title.setToolTip(title)
         keys = ZoteroClient.scope_keys([key], include, self._collections) if key else batch
         scanned_scope = "__all__" in self._batch_scope or keys <= self._batch_scope
@@ -1800,7 +1831,7 @@ class Window(QMainWindow):
         if kind == "markdown":
             detail = "是否立即将原文 PDF 上传至 MinerU 并转换为 Markdown？将使用 MinerU 额度。"
             if settings["summary_auto"]:
-                detail += " 已开启自动总结，转换后将向配置的模型发送正文，可能产生费用。" + self._agent_notice("summary")
+                detail += " 已开启自动总结，转换后将向配置的模型发送正文。" + self._summary_notice()
         else:
             if kind == "translation":
                 provider, model, _ = translation_model(settings)
@@ -1819,7 +1850,8 @@ class Window(QMainWindow):
                 depth = "通读" if settings["summary_depth"] == "quick" else "精读两遍"
                 detail = f"是否立即将全文发送给模型{depth}，并把总结以 SUM_*.md 附件添加到对应论文？"
             notice = self._agent_notice("translate" if kind == "translation" else "summary")
-            detail += notice or f" 使用 {PROVIDERS[provider][0]} · {model}，费用按服务商计费。"
+            detail += notice or (f" 使用 {PROVIDERS[provider][0]} · {model}。" +
+                                 (self._summary_notice() if kind == "summary" else "费用按服务商计费。"))
             if not notice and provider != "ollama" and not self.config.llm_keys.get(provider):
                 problem = f"请先在设置中填写 {PROVIDERS[provider][0]} 的 API Key。"
         if not self.engine.bridge_info:
@@ -1863,7 +1895,7 @@ class Window(QMainWindow):
         if len(papers) > 8:
             names += f"\n…… 等共 {len(papers)} 篇，可展开详细信息核对全部文件。"
         if self.summary_auto.isChecked():
-            names += "\n自动总结已开启，将向配置的模型发送正文，可能产生费用。" + self._agent_notice("summary")
+            names += "\n自动总结已开启，将向配置的模型发送正文。" + self._summary_notice()
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("发现新增或未转换的论文 PDF")
@@ -1925,7 +1957,7 @@ class Window(QMainWindow):
         if pending and not self.smoke:
             uploads = sum(r.get("conversion_stage") not in ACTIVE or r.get("conversion_stage") == "queued" for r in pending)
             names = "\n".join("• " + (r["pdf_name"] or r["title"]) for r in pending[:10])
-            auto = ("新转换完成后将自动总结，按模型用量计费。" + self._agent_notice("summary")) if self.summary_auto.isChecked() else ""
+            auto = ("新转换完成后将自动总结。" + self._summary_notice()) if self.summary_auto.isChecked() else ""
             answer = QMessageBox.question(self, "开始转换",
                 f"待提交 {uploads} 篇，继续原阶段 {len(pending)-uploads} 篇。上传会使用 MinerU 额度。{auto}\n"
                 f"{names}\n确定开始吗？")
@@ -2103,7 +2135,7 @@ class Window(QMainWindow):
                     self.engine.command("start", [paper["key"]])
             return
         if QMessageBox.question(self, "重新生成 AI 总结", f"已删除《{paper['title'][:60]}》的 AI 总结卡片。\n\n"
-                                              "现在重新生成 AI 总结吗？") == QMessageBox.StandardButton.Yes:
+                                              "现在重新生成 AI 总结吗？" + self._summary_notice()) == QMessageBox.StandardButton.Yes:
             if self.save_settings():
                 self.summarizer.command("enqueue", [(paper["key"], paper["title"])])
 
@@ -2494,10 +2526,10 @@ class Window(QMainWindow):
     def refresh_progress(self):
         if not hasattr(self, "summarizer"):
             return
-        key = self.summarizer.reading
-        pos = self.paper_model.positions.get(key)
-        reading = pos is not None and self.paper_model.rows[pos].get("summary_status") in ("排队中", "等待重试")
-        self.paper_model.update_progress(key, self.summarizer.reading_percent() if reading else None)
+        model = self.paper_model
+        model.update_readings({k: percent for k, percent in self.summarizer.progress().items()
+                               if k in model.positions and model.rows[model.positions[k]].get("summary_status")
+                               in ("排队中", "等待重试")})
 
     def paper_changed(self, key, checked):
         self._selection_count()
@@ -2703,12 +2735,18 @@ class Window(QMainWindow):
             self.statusBar().showMessage(data["message"], 30000)
             if not self.smoke:
                 self.tray.showMessage(NAME + " · 转换完成", data["message"])
-        elif kind in ("summaries", "translations"):
+        elif kind == "summaries":
+            if not self.summary_refresh.isActive():
+                self.summary_refresh.start(200)
+        elif kind == "translations":
             self.engine.command("publish")
         elif kind == "translation_plugin_outdated" and not self.smoke:
             QTimer.singleShot(0, lambda: self.offer_plugin_update(data, "把双语 PDF 加入论文条目", "2.3",
                                                                   PLUGIN_FOR_TRANSLATION))
-        elif kind in ("summary_attached", "translation_attached"):
+        elif kind == "summary_attached":
+            if not self.summary_scan.isActive():
+                self.summary_scan.start(1000)
+        elif kind == "translation_attached":
             self.engine.command("scan")  # list the new card / PDF under the paper and pick up its unticking
         elif kind == "preview_ready":
             self.statusBar().showMessage(f"指定页翻译已保存到 {data}", 20000)

@@ -115,13 +115,15 @@ class Store:
                     result[row["key"]] = entry
         return result
 
-    def next_task(self, table: str) -> dict | None:
+    def next_task(self, table: str, *, exclude=(), allow_queued=True) -> dict | None:
         if table not in ("summaries", "translations"):
             raise ValueError(table)
+        stages = "('queued','attach','export')" if allow_queued else "('attach','export')"
+        skip = " AND key NOT IN (" + ",".join("?" for _ in exclude) + ")" if exclude else ""
         with self.lock:
-            row = self.db.execute(f"SELECT * FROM {table} WHERE stage IN ('queued','attach','export') AND next_try<=? "
+            row = self.db.execute(f"SELECT * FROM {table} WHERE stage IN {stages} AND next_try<=?{skip} "
                                   "ORDER BY CASE stage WHEN 'queued' THEN 1 ELSE 0 END,created LIMIT 1",
-                                  (time.time(),)).fetchone()
+                                  (time.time(), *exclude)).fetchone()
         if not row:
             return None
         job = dict(row)
@@ -317,10 +319,17 @@ class Store:
         with self.lock, self.db:
             self.db.execute("DELETE FROM summaries WHERE key=?", (key,))
 
-    def cancel_summaries(self, keep: str = "") -> int:
-        """Drop queued summaries (the paper being read is still 'queued'); `keep` spares that one."""
+    def queued_summaries(self):
+        with self.lock:
+            return dict(self.db.execute("SELECT key,title FROM summaries WHERE stage='queued'"))
+
+    def cancel_summaries(self, keep=()) -> int:
+        """Drop waiting summaries while preserving any in-flight reads selected by the caller."""
+        if isinstance(keep, str):
+            keep = (keep,)
+        skip = " AND key NOT IN (" + ",".join("?" for _ in keep) + ")" if keep else ""
         with self.lock, self.db:
-            return self.db.execute("DELETE FROM summaries WHERE stage='queued' AND key<>?", (keep,)).rowcount
+            return self.db.execute("DELETE FROM summaries WHERE stage='queued'" + skip, tuple(keep)).rowcount
 
     # ------------------------------------------------------------------ bilingual PDFs
     def enqueue_translation(self, key: str, title: str, *, meta=None) -> bool:

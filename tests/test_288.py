@@ -101,8 +101,10 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(pkg.babel,"0.9.1")
 
     def test_incompatible_feed(self):
-        self.assertEqual(self.feed(dict(min_app="3.0.0")).worker,"2.9.2")
-        for opts in (dict(protocol=2),dict(min_app="3.0.1"),dict(worker="2.8.0")):
+        current = eu.updates.__version__
+        major, minor, patch = eu.updates.version(current)
+        self.assertEqual(self.feed(dict(min_app=current)).worker,"2.9.2")
+        for opts in (dict(protocol=2),dict(min_app=f"{major}.{minor}.{patch+1}"),dict(worker="2.8.0")):
             self.assertEqual(self.feed(opts).worker, r.WORKER_VERSION)
 
     def test_skip_drafts_and_untrusted_tags(self):

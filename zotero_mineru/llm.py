@@ -15,7 +15,7 @@ from .clients import ServiceError, safe_message
 
 # key: (label, protocol, default base URL, suggested models — the first is the default)
 PROVIDERS = {
-    "deepseek": ("DeepSeek（深度求索）", "openai", "https://api.deepseek.com", ["deepseek-v4-flash", "deepseek-v4-pro"]),
+    "deepseek": ("DeepSeek（深度求索）", "openai", "https://api.deepseek.com", ["deepseek-flash", "deepseek-v4-pro"]),
     "qwen": ("通义千问（阿里云百炼）", "openai", "https://dashscope.aliyuncs.com/compatible-mode/v1",
              ["qwen-plus", "qwen3-max", "qwen-flash", "qwen-long", "qwen3-vl-plus", "qwen-vl-max"]),
     "mimo": ("小米 MiMo", "openai", "https://api.xiaomimimo.com/v1", ["mimo-v2.5", "mimo-v2.5-pro", "mimo-v2-flash"]),
@@ -44,7 +44,9 @@ LIMIT_WORDS = ("<=", "less than", "maximum", "exceed", "range", "at most", "too 
 OUTPUT_CAPS: dict[tuple, int] = {}
 # Models that rejected image input; later calls to them send text only.
 TEXT_ONLY: set[tuple] = set()
-VISION_HINTS = ("image", "vision", "multimodal", "unknown variant", "content type", "多模态", "图片", "图像", "视觉")
+TEXT_ONLY_HINTS = ("does not support image input", "does not support images", "does not support vision",
+                   "image input is not supported", "only supports text", "unknown variant `image_url`",
+                   "不支持图片输入", "不支持图像输入", "不支持视觉", "仅支持文本")
 FIGURES_INTRO = "以下为论文中的图片（共 {count} 张），编号与正文中的 [图 N] 标记一一对应："
 
 
@@ -90,6 +92,10 @@ class LLMClient:
         if not self.key and provider != "ollama":
             raise ServiceError("请在设置中填写大模型 API Key。", auth=True)
         self.session = requests.Session()
+        # Keep model capability stable for all turns of a paper already in progress.
+        self._text_only = self._cap_key in TEXT_ONLY or (
+            self.provider == "deepseek" and self.model == "deepseek-v4-pro"
+            and self.base in ("https://api.deepseek.com", "https://api.deepseek.com/v1"))
         self.cancelled = lambda: False
         self.requests_sent = 0
 
@@ -163,7 +169,7 @@ class LLMClient:
 
     @property
     def sees_images(self) -> bool:
-        return self._cap_key not in TEXT_ONLY
+        return not self._text_only
 
     def chat(self, system: str, user: str, *, max_tokens: int | None = None, temperature: float = 0.2,
              images: list[dict] | None = None) -> tuple[str, dict]:
@@ -199,9 +205,10 @@ class LLMClient:
                 raise
             except ServiceError as error:
                 message = str(error).lower()
-                if images and any(f"http {code}" in message for code in (400, 413, 415, 422)) \
-                        and any(hint in message for hint in VISION_HINTS):
-                    # This model cannot take pictures (e.g. DeepSeek): remember it and continue with text only.
+                if images and any(f"http {code}" in message for code in (400, 415, 422)) \
+                        and any(hint in message for hint in TEXT_ONLY_HINTS):
+                    # A broken or oversized figure must not turn off vision for other papers.
+                    self._text_only = True
                     TEXT_ONLY.add(self._cap_key)
                     images = []
                     messages = [{"role": "user", "content": user}, *messages[1:]]

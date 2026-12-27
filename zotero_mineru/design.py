@@ -300,6 +300,24 @@ class HighlightRows:
             painter.restore()
 
 
+class CollectionTitle(QLabel):
+    """Keep the full name available to the layout, tooltip and accessibility tools."""
+    def __init__(self, text):
+        super().__init__(text)
+        self.setObjectName("section")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+
+    def minimumSizeHint(self):
+        return QSize(0, super().minimumSizeHint().height())
+
+    def paintEvent(self, event):
+        rect = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, rect.width())
+        painter = QPainter(self)
+        painter.setPen(self.palette().color(self.foregroundRole()))
+        painter.drawText(rect, self.alignment(), text)
+
+
 class ItemTree(HighlightRows, QTreeWidget):
     pass
 

@@ -20,6 +20,7 @@ from zotero_mineru.clients import MinerUClient
 from zotero_mineru.config import Config
 from zotero_mineru.gui import Window
 from zotero_mineru.review import ReviewDialog
+from zotero_mineru.summarizer import Reading
 
 APP = QApplication.instance() or QApplication([])
 
@@ -85,6 +86,27 @@ class CheckboxTests(unittest.TestCase):
 
     def row(self, key):
         return next(n for n, r in enumerate(self.window._rows) if r["key"] == key)
+
+    def test_summary_parallelism_and_vision_settings(self):
+        w = self.window
+        spin = w.summary_concurrency
+        self.assertEqual((spin.minimum(), spin.value(), spin.maximum()), (1, 20, 200))
+        self.assertTrue(w.summary_vision.isChecked())
+        self.assertTrue(w.vision_max.isEnabled())
+        self.assertEqual(w.vision_max.value(), 30)
+        spin.setValue(201)
+        w.summary_vision.setChecked(False)
+        self.assertTrue(w.save_settings())
+        saved = Config(w.config.home).data
+        self.assertEqual(saved["summary_concurrency"], 200)
+        self.assertFalse(saved["summary_vision"])
+        self.assertEqual(saved["mineru_concurrency"], 20)
+        spin.setValue(0)
+        self.assertEqual(spin.value(), 1)
+        w.summary_agent.setCurrentIndex(w.summary_agent.findData("codex"))
+        self.assertTrue(spin.isHidden())
+        w.summary_agent.setCurrentIndex(0)
+        self.assertFalse(spin.isHidden())
 
     def test_independent_agent_choices_and_rescan(self):
         from zotero_mineru.agent_discovery import Installation
@@ -244,6 +266,40 @@ class CheckboxTests(unittest.TestCase):
             QTest.keyClick(w.ocr, Qt.Key.Key_Space)
             self.assertEqual(w.ocr.isChecked(), before)
             self.assertFalse(w.grab().isNull())
+
+    def test_wide_layout_uses_available_space_and_keeps_dragged_sidebar(self):
+        w = self.window
+        w.resize(1366, 768)
+        w.show()
+        APP.processEvents()
+        narrow = w.table.columnWidth(1)
+        folder = w._folder_nodes["COLLECT1"]
+        title = "示例分类与多栏布局宽屏显示测试"
+        folder.setData(0, Qt.ItemDataRole.AccessibleTextRole, title)
+        self.click_category(folder)
+        for width in (1920, 2304, 2880, 3840):
+            w.resize(width, 1100)
+            APP.processEvents()
+            margins = w.workspace_layout.contentsMargins()
+            self.assertEqual(margins.left(), margins.right())
+            self.assertLessEqual(margins.left(), 28)
+            self.assertEqual(w.header_layout.contentsMargins().left(), margins.left() + 5)
+            self.assertGreater(w.sidebar.width(), 220)
+            self.assertGreater(w.table.columnWidth(1), narrow + (width - 1366) * .7)
+            self.assertEqual(w.list_title.text(), title)
+            self.assertGreaterEqual(w.list_title.width(), w.list_title.fontMetrics().horizontalAdvance(title))
+            self.assertEqual(w.table.horizontalScrollBar().maximum(), 0)
+        w.main_splitter.moveSplitter(408, 1)
+        w.list_title.setText(title * 20)
+        for width, height in ((980, 610), (928, 440), (2304, 1334)):
+            w.resize(width, height)
+            APP.processEvents()
+            self.assertLess(w.list_title.geometry().right(), w.total_label.x())
+            self.assertLess(w.total_label.geometry().right(), w.summary_btn.x())
+            self.assertLess(w.more.geometry().right(), w.tabs.width())
+            self.assertEqual(w.tabs.geometry().right() + 1, w.main_splitter.width())
+            self.assertEqual(w.table.horizontalScrollBar().maximum(), 0)
+        self.assertEqual(w.sidebar.width(), 408)
 
     def test_screen_fit_and_visible_selection_across_focus_changes(self):
         from zotero_mineru.design import color
@@ -1023,9 +1079,9 @@ class CheckboxTests(unittest.TestCase):
         self.service.state.update(protocol=5, bridge_version="2.3.1")
         w.engine.command("bridge-check")
         self.wait(lambda: "2.3.1" in w.updates.plugin.text())
-        self.assertIn("更新至 2.3.6", w.updates.plugin.text())
+        self.assertIn("更新至 2.3.7", w.updates.plugin.text())
         self.assertIn("建议更新", w.connection.text())
-        self.service.state.update(bridge_version="2.3.6")
+        self.service.state.update(bridge_version="2.3.7")
         w.engine.command("bridge-check")
         self.wait(lambda: "已匹配" in w.updates.plugin.text())
         self.assertNotIn("建议更新", w.connection.text())
@@ -1039,7 +1095,7 @@ class CheckboxTests(unittest.TestCase):
         box.deferred = "idle"
         with mock.patch.object(w, "quit_app") as quit_app:
             for worker, field, value in ((w,"_watching",True), (w.researcher,"running","review"),
-                                         (w.translator,"process",object()), (w.summarizer,"reading","key")):
+                                         (w.translator,"process",object()), (w.summarizer,"readings",{"key": Reading({})})):
                 with mock.patch.object(worker, field, value):
                     self.assertTrue(updates.busy(w))
                     box.when_idle()
@@ -1139,8 +1195,9 @@ class CheckboxTests(unittest.TestCase):
         self.window.summarizer.join(timeout=5)
         self.window.store.enqueue_summary("NOSUMMRY", "Markdown without summary")
         self.window.store.enqueue_summary("LEGACY00", "Legacy 0")
-        self.window.summarizer.reading = "NOSUMMRY"
-        self.window.summarizer.reading_steps = (1, 2, time.monotonic())  # the first of two model calls is done
+        reads = self.window.summarizer.readings
+        reads["NOSUMMRY"] = Reading(self.window.store.summaries()["NOSUMMRY"])
+        reads["NOSUMMRY"].steps = (1, 2, time.monotonic())
         self.window.engine.command("publish")
         self.wait(lambda: self.window._rows[self.row("NOSUMMRY")]["summary_status"] == "排队中")
         reading = self.window.paper_model.index(self.row("NOSUMMRY"), SUMMARY_COLUMN)
@@ -1156,8 +1213,13 @@ class CheckboxTests(unittest.TestCase):
         self.window.progress_delegate.paint(painter, option,
                                             self.window.table.model().index(self.row("NOSUMMRY"), SUMMARY_COLUMN))
         painter.end()
-        self.window.summarizer.reading = ""  # finished: the bar goes away on the next tick
+        reads["LEGACY00"] = Reading(self.window.store.summaries()["LEGACY00"])
         self.window.refresh_progress()
+        self.assertGreaterEqual(reading.data(PROGRESS_ROLE), 50)
+        self.assertIsNotNone(waiting.data(PROGRESS_ROLE))
+        del reads["NOSUMMRY"]
+        self.window.refresh_progress()
+        self.assertIsNotNone(waiting.data(PROGRESS_ROLE))
         self.assertEqual(reading.data(), "排队中")
         self.assertIsNone(reading.data(PROGRESS_ROLE))
 
@@ -1170,7 +1232,7 @@ class CheckboxTests(unittest.TestCase):
         store = self.window.store
         store.enqueue_summary("NOSUMMRY", "Markdown without summary")
         store.enqueue_summary("LEGACY00", "Legacy 0")
-        self.window.summarizer.reading = "NOSUMMRY"  # as if the model were reading it right now
+        self.window.summarizer.readings["NOSUMMRY"] = Reading(store.summaries()["NOSUMMRY"])
         with mock.patch.object(self.window, "_ask_stop", return_value="") as ask:
             self.window.stop_summaries()
         ask.assert_called_once_with("Markdown without summary", 1)

@@ -216,8 +216,11 @@ class PaperModel(QAbstractItemModel):
         return True
 
     def update_progress(self, key, percent):
+        self.update_readings({key: percent} if percent is not None else {})
+
+    def update_readings(self, readings):
         previous = self.progress
-        self.progress = {key: percent} if percent is not None else {}
+        self.progress = readings
         for changed in previous.keys() | self.progress.keys():
             if changed in self.positions and previous.get(changed) != self.progress.get(changed):
                 index = self.index(self.positions[changed], SUMMARY_COLUMN)

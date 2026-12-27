@@ -54,10 +54,16 @@ def _dpapi(data: bytes, decrypt: bool = False) -> bytes:
 
 
 DEFAULT_MINERU_CONCURRENCY = 20
+DEFAULT_SUMMARY_CONCURRENCY = 20
+MAX_SUMMARY_CONCURRENCY = 200
 
 
 def mineru_limit(value):
     return min(50, max(1, value)) if type(value) is int else DEFAULT_MINERU_CONCURRENCY
+
+
+def summary_limit(value):
+    return min(MAX_SUMMARY_CONCURRENCY, max(1, value)) if type(value) is int else DEFAULT_SUMMARY_CONCURRENCY
 
 
 DEFAULTS = {
@@ -80,7 +86,8 @@ DEFAULTS = {
     # AI 总结正文字数上限（中文按字计，英文单词和数字按词计）。
     "summary_max_words": 3000,
     # 看图：把论文中的图片随全文一起发给支持看图的模型（不支持的模型自动只读文字）。
-    "summary_vision": False, "summary_vision_max": 30,
+    "summary_vision": True, "summary_vision_max": 30,
+    "summary_concurrency": DEFAULT_SUMMARY_CONCURRENCY,
     # 研究综述与新文献追踪：总开关；综述范围（勾选的分类及其全部子分类）；服务商/模型留空表示与 AI 总结相同。
     "research_enabled": False, "research_roots": [], "research_provider": "", "research_model": "",
     "research_interval_days": 7, "research_reread": 6, "research_html": True,
@@ -140,6 +147,7 @@ class Config:
                 except (OSError, ValueError, RuntimeError):
                     self.load_error = "无法解密文献数据库 API Key。"
         self.data["mineru_concurrency"] = mineru_limit(self.data["mineru_concurrency"])
+        self.data["summary_concurrency"] = summary_limit(self.data["summary_concurrency"])
         if self.data["storage_mode"] not in ("import", "link"):
             self.data["storage_mode"] = "import"
         pairing_path = self.home / "bridge.json"

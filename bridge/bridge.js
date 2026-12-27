@@ -2,7 +2,7 @@
    creation, and moving a paper's own attachments/notes to the Zotero trash. */
 var MineruBridge = {
     PROTOCOL: 5,
-    VERSION: "2.3.6",
+    VERSION: "2.3.7",
     // Same pieces Zotero uses for PDF names ("作者 - 年份 - 标题"), joined as 作者_标题.
     NAME_TEMPLATE: '{{ firstCreator suffix="_" }}{{ title truncate="100" }}',
     revision: 0,
@@ -201,6 +201,13 @@ var MineruBridge = {
                 throw new Error("原 PDF 已删除或移动，未添加结果。");
             }
         }
+        if (kind === "summary" && data.markdown_key) {
+            if (!/^[A-Z0-9]{8}$/.test(data.markdown_key)) throw new Error("全文标识无效。");
+            const md = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, data.markdown_key);
+            if (!md || md.deleted || md.parentID !== parent.id || !this.isMarkdown(md)) {
+                throw new Error("原 Markdown 已删除或移动，未添加总结。");
+            }
+        }
         const file = this.normalized(data.file);
         const pdf = kind === "translation";
         const pattern = pdf ? /^(双语|译文)_.+\.pdf$/i : /\.md$/i;
@@ -254,18 +261,26 @@ var MineruBridge = {
         const item = data.mode === "link"
             ? await Zotero.Attachments.linkFromFile(options)
             : await Zotero.Attachments.importFromFile(options);
+        let noteKey = "";
+        if (kind === "summary" && data.note_html) {
+            try {
+                const note = new Zotero.Item("note");
+                note.libraryID = libraryID;
+                note.parentID = parent.id;
+                note.setNote(String(data.note_html).slice(0, 500000));
+                await note.saveTx();
+                noteKey = note.key;
+            }
+            catch (error) {
+                // Only retire the new attachment. A retry can reuse the saved local card.
+                item.deleted = true;
+                await item.saveTx();
+                throw error;
+            }
+        }
         if (replaced) {
             replaced.deleted = true;
             await replaced.saveTx();
-        }
-        let noteKey = "";
-        if (kind === "summary" && data.note_html) {
-            const note = new Zotero.Item("note");
-            note.libraryID = libraryID;
-            note.parentID = parent.id;
-            note.setNote(String(data.note_html).slice(0, 500000));
-            await note.saveTx();
-            noteKey = note.key;
         }
         return { key: item.key, path: (await item.getFilePathAsync()) || file.path, skipped: false,
             replaced: replaced ? replaced.key : "", note_key: noteKey };

@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .clients import ServiceError, ZoteroClient, file_url_to_path, is_markdown_attachment, is_summary_attachment, safe_message
-from .config import BRIDGE_MIN_PROTOCOL
+from .config import BRIDGE_MIN_PROTOCOL, summary_limit
 from .agent_discovery import spec
 from .agent_client import AgentClient
 from .llm import LLMClient
@@ -129,6 +129,28 @@ def _write_index(store, output_root, include):
         os.replace(temporary, output_root / name)
 
 
+class Reading:
+    """Progress and cancellation belong to a single generation of one paper."""
+
+    def __init__(self, job):
+        self.job = job
+        self.cancelled = False
+        self.steps = (0, 1, time.monotonic())
+        self.call_seconds = 60.0
+
+    def percent(self):
+        done, total, started = self.steps
+        current = min(0.95, 1 - math.exp(-1.5 * (time.monotonic() - started) / max(self.call_seconds, 1)))
+        return max(1, min(99, int(100 * (done + current) / max(total, 1))))
+
+    def step(self, done, total):
+        finished, _, started = self.steps
+        now = time.monotonic()
+        if done > finished:
+            self.call_seconds = 0.6 * self.call_seconds + 0.4 * (now - started) / (done - finished)
+        self.steps = (done, total, now)
+
+
 class Summarizer(threading.Thread):
     def __init__(self, store, settings: dict, keys: dict, bridge_token: str, work_dir: Path, emit,
                  *, zotero_factory=ZoteroClient, llm_factory=LLMClient):
@@ -141,51 +163,49 @@ class Summarizer(threading.Thread):
         self.zotero = zotero_factory(self.settings["zotero_port"], bridge_token)
         self.commands = queue.Queue()
         self.stopping = threading.Event()
-        # Key of the paper whose full text the model is reading now ("" when idle); read by the window.
-        self.reading = ""
-        # (model calls finished, calls planned, when the current one started) for that paper's progress bar.
-        self.reading_steps = (0, 1, time.monotonic())
-        # Running estimate of how long one model call takes; the model reports nothing while it writes.
-        self.call_seconds = 60.0
+        # One dispatcher owns the Zotero client, publishing and index. Only model work runs in parallel.
+        self.readings: dict[str, Reading] = {}
+        self._lock = threading.RLock()
 
     def command(self, action: str, data=None):
         self.commands.put((action, data))
 
-    def reading_percent(self) -> int | None:
-        """A rough percentage for the paper being read: finished calls plus time spent in the current one."""
-        if not self.reading:
-            return None
-        done, total, started = self.reading_steps
-        current = min(0.95, 1 - math.exp(-1.5 * (time.monotonic() - started) / max(self.call_seconds, 1)))
-        return max(1, min(99, int(100 * (done + current) / max(total, 1))))
+    def progress(self):
+        with self._lock:
+            return {k: r.percent() for k, r in self.readings.items() if not r.cancelled}
 
-    def _step(self, done: int, total: int):
-        finished, _, started = self.reading_steps
-        now = time.monotonic()
-        if done > finished:  # a call has just returned: learn how long calls take with this model
-            self.call_seconds = 0.6 * self.call_seconds + 0.4 * (now - started) / (done - finished)
-        self.reading_steps = (done, total, now)
+    @property
+    def reading(self):
+        return next(iter(self.progress()), "")
+
+    @property
+    def reading_steps(self):
+        with self._lock:
+            return next((r.steps for r in self.readings.values() if not r.cancelled), (0, 1, time.monotonic()))
+
+    def reading_percent(self):
+        return next(iter(self.progress().values()), None)
 
     def cancel(self, *, current: bool = False) -> int:
-        """Called from the window and effective at once, even while this thread waits for the model.
-
-        Queued papers are dropped; with `current` the paper being read is dropped too and makes no further model
-        calls (a request already sent cannot be recalled). Returns the number of queued papers dropped."""
-        jobs = self.store.summaries()
-        reading = self.reading if jobs.get(self.reading, {}).get("stage") == "queued" else ""
-        title = jobs[reading]["title"] if reading else ""
-        dropped = self.store.cancel_summaries(keep="" if current else reading)
-        queued = dropped - (1 if current and reading else 0)
-        if current and reading:
-            self.log("已停止 AI 总结：" + (f"取消排队中的 {queued} 篇；" if queued else "")
-                     + f"正在阅读的《{title}》不再继续调用大模型。")
-        else:
-            self.log(f"已取消 {queued} 篇排队中的 AI 总结" + (f"；正在阅读的《{title}》会写完并加入 Zotero。" if reading else "。"))
+        """Stop further calls immediately. Already sent requests retain a slot until they return."""
+        with self._lock:
+            live = {k: r for k, r in self.readings.items() if not r.cancelled
+                    and self.store.summary_active(k, r.job["created"])}
+            dropped = self.store.cancel_summaries(keep=() if current else live)
+            if current:
+                for read in live.values():
+                    read.cancelled = True
+        queued = dropped - (len(live) if current else 0)
+        message = f"已取消 {queued} 篇排队中的 AI 总结。"
+        if live:
+            message += f"正在阅读的 {len(live)} 篇" + ("不再继续调用大模型。" if current else "会写完并加入 Zotero。")
+        self.log(message)
         self.emit("summaries", None)
         return queued
 
     def close(self):
-        self.stopping.set()
+        with self._lock:
+            self.stopping.set()
         self.commands.put(("stop", None))
 
     def log(self, value):
@@ -230,19 +250,24 @@ class Summarizer(threading.Thread):
             self.repair()
         except Exception as error:
             self.log("检查 AI 总结记录失败：" + str(error))
+        dispatched = False
         while not self.stopping.is_set():
             try:
-                action, data = self.commands.get(timeout=0.5)
+                action, data = self.commands.get(timeout=0 if dispatched else 0.5)
                 if action == "stop":
                     break
-                self.handle(action, data)
+                if action == "complete":
+                    self._complete(*data)
+                else:
+                    self.handle(action, data)
             except queue.Empty:
                 pass
             except Exception as error:
                 self.emit("llm_probe", safe_message(str(error)))
             try:
-                self.process_one()
+                dispatched = self.process_one(background=True)
             except Exception as error:
+                dispatched = False
                 self.log("AI 总结队列错误：" + str(error))
 
     def handle(self, action: str, data):
@@ -264,36 +289,138 @@ class Summarizer(threading.Thread):
             self.emit("llm_models", models)
             self.emit("llm_probe", f"已获取 {len(models)} 个模型。")
 
-    def process_one(self):
+    def process_one(self, *, background=False):
+        """Reserve a distinct paper or advance a saved card, even when all read slots are busy."""
         if self.stopping.is_set():
-            return
-        job = self.store.next_task("summaries")
-        if not job:
-            return
-        self.reading_steps = (0, 1, time.monotonic())
-        self.reading = job["key"] if job["stage"] == "queued" else ""
+            return False
+        limit = 1 if self.settings.get("summary_agent") else summary_limit(self.settings.get("summary_concurrency"))
+        with self._lock:
+            job = self.store.next_task("summaries", exclude=self.readings, allow_queued=len(self.readings) < limit)
+            if not job:
+                return False
+            read = Reading(job) if job["stage"] == "queued" else None
+            if read:
+                self.readings[job["key"]] = read
         try:
-            self.advance(job)
-        except Cancelled:
-            return  # stopped in the window, which already removed the job and logged it
+            prepared = self.advance(job)
+            if prepared:
+                args = (read, self.settings, *prepared)
+                if background:
+                    # The dispatcher bounds live threads. Exiting must not wait for long HTTP timeouts.
+                    threading.Thread(target=self._read, args=args, kwargs={"background": True},
+                                     name="summary-" + job["key"], daemon=True).start()
+                else:
+                    self._read(*args, background=False)
+                return True
         except Exception as error:
-            current = self.store.statuses("summaries", [job["key"]]).get(job["key"])
-            if not current or current["stage"] not in ("queued", "attach", "export"):
-                return
-            attempt = job["attempts"] + 1
-            message = safe_message(str(error) or type(error).__name__, self.keys.get(self.settings["llm_provider"], ""))
-            if isinstance(error, ServiceError) and error.retryable and attempt <= 3:
-                self.store.update_summary(job["key"], attempts=attempt, error=message, next_try=time.time() + 60 * attempt)
+            if read:
+                self._complete(read, None, error)
             else:
-                self.store.update_summary(job["key"], stage="failed", resume_stage=current["stage"], error=message, attempts=attempt)
-            self.log(f"AI 总结失败：{job['title']}：{message}")
-        finally:
-            self.reading = ""
+                self._failed(job, error)
+                self.emit("summaries", None)
+            return True
+        if read:
+            self._complete(read, None, None)
+        else:
+            self.emit("summaries", None)
+        return True
+
+    def _failed(self, job, error):
+        current = self.store.statuses("summaries", [job["key"]]).get(job["key"])
+        if not current or current["stage"] not in ("queued", "attach", "export"):
+            return
+        attempt = job["attempts"] + 1
+        message = safe_message(str(error) or type(error).__name__, self.keys.get(self.settings["llm_provider"], ""))
+        if isinstance(error, ServiceError) and error.retryable and attempt <= 3:
+            self.store.update_summary(job["key"], attempts=attempt, error=message, next_try=time.time() + 60 * attempt)
+        else:
+            self.store.update_summary(job["key"], stage="failed", resume_stage=current["stage"], error=message, attempts=attempt)
+        self.log(f"AI 总结失败：{job['title']}：{message}")
+
+    def _read(self, read, settings, client, meta, markdown, *, background):
+        # Settings are replaced as a whole on configure. Keep the same snapshot and client for every turn.
+        key = read.job["key"]
+
+        def cancelled():
+            with self._lock:
+                return (self.stopping.is_set() or read.cancelled
+                        or not self.store.summary_active(key, read.job["created"]))
+
+        def progress(text):
+            with self._lock:
+                if cancelled():
+                    raise Cancelled()
+                self.store.update_summary(key, progress=text)
             self.emit("summaries", None)
 
-    def _progress(self, key: str, text: str):
-        self.store.update_summary(key, progress=text)
-        self.emit("summaries", None)
+        result = error = None
+        try:
+            if cancelled():
+                raise Cancelled()
+            files = settings["summary_depth"] == "files"
+            vision = settings.get("summary_vision", True) and settings.get("summary_agent", "") in ("", "codex")
+            card, usage = summarize(client, meta, markdown.read_text(encoding="utf-8", errors="strict" if files else "replace"),
+                                    lang=settings["summary_language"], depth=settings["summary_depth"],
+                                    budget=settings["summary_budget"], part_tokens=settings["summary_part_tokens"],
+                                    max_output=settings["summary_max_output"] or None,
+                                    max_words=settings.get("summary_max_words", 3000), vision=vision,
+                                    vision_max=settings.get("summary_vision_max", 30), base_dir=markdown.parent,
+                                    log=progress, step=read.step, cancelled=cancelled)
+            result = (settings, client.display, meta, markdown, card, usage)
+        except Cancelled:
+            pass
+        except Exception as exc:
+            error = exc.with_traceback(None)
+        finally:
+            if isinstance(client, LLMClient):
+                client.session.close()
+        if background:
+            self.command("complete", (read, result, error))
+        else:
+            self._complete(read, result, error)
+
+    def _complete(self, read, result, error):
+        job = read.job
+        key = job["key"]
+        # Do not let a late response or failure touch a cancelled and re-enqueued generation.
+        with self._lock:
+            try:
+                if read.cancelled or self.stopping.is_set() or not self.store.summary_active(key, job["created"]):
+                    return
+                if error:
+                    self._failed(job, error)
+                elif result:
+                    try:
+                        self._save(key, *result)
+                    except Exception as exc:
+                        self._failed(job, exc)
+            finally:
+                del self.readings[key]
+                self.emit("summaries", None)
+
+    def _save(self, key, settings, model, meta, markdown, card, usage):
+        meta["figures_viewed"] = usage.get("images", 0)
+        meta["usage"] = usage
+        seen = f"，实际请求 {usage['requests']} 次"
+        if "available" in usage:
+            seen += f"，图片可用 {usage['available']} 张，模型看图 {meta['figures_viewed']} 张，忽略 {usage['ignored']} 张"
+        stem = markdown.stem
+        base = stem[3:] if stem.upper().startswith("MD_") else fallback_base(meta["creator"], meta["title"], markdown.name)
+        name = markdown_filename(base, prefix="SUM_")
+        output_root = Path(settings["output_root"])
+        if settings["storage_mode"] == "link":
+            meta["markdown_rel"] = relative_markdown(meta, output_root)
+            target = publish_file(output_root, name, key, text=render_card(meta, card, meta["language"], model))
+        else:
+            target = self.work_dir / key / name
+            meta["markdown_rel"] = relative_markdown(meta, None)
+            write_text(target, render_card(meta, card, meta["language"], model))
+        meta["mode"] = settings["storage_mode"]
+        self.store.update_summary(key, stage="attach", resume_stage="attach", file=str(target), card=card, meta=meta,
+                                  model=model, attempts=0, error="", next_try=0,
+                                  progress=f"已生成（{usage['calls']} 次调用{seen}，输入约 {usage['input']} / 输出 {usage['output']} tokens）")
+        self.log(f"AI 总结已生成：{meta['title']}（{model}，{usage['calls']} 次调用{seen}，"
+                 f"输入 {usage['input']} / 输出 {usage['output']} tokens）")
 
     def advance(self, job: dict):
         key = job["key"]
@@ -335,44 +462,15 @@ class Summarizer(threading.Thread):
                 raise ServiceError("已有 Markdown 与选中的原文不同，请先核对原文及全文附件。")
             meta = dict(paper_meta(item, markdown), **links,
                         format_version=2, language=self.settings["summary_language"])
+            if not self.store.summary_active(key, job["created"]):
+                return
             client = self.client()
-            self._progress(key, f"正在阅读（{client.display}）…")
+            self.store.update_summary(key, progress=f"正在阅读（{client.display}）…")
+            self.emit("summaries", None)
             file_reading = self.settings["summary_depth"] == "files"
             if file_reading and not isinstance(client, AgentClient):
                 raise ServiceError("文件精读需要选择支持的本地 Agent。")
-            card, usage = summarize(client, meta, markdown.read_text(encoding="utf-8", errors="strict" if file_reading else "replace"),
-                                    lang=self.settings["summary_language"], depth=self.settings["summary_depth"],
-                                    budget=self.settings["summary_budget"], part_tokens=self.settings["summary_part_tokens"],
-                                    max_output=self.settings["summary_max_output"] or None,
-                                    max_words=self.settings.get("summary_max_words", 3000),
-                                    vision=self.settings.get("summary_vision", False),
-                                    vision_max=self.settings.get("summary_vision_max", 30), base_dir=markdown.parent,
-                                    log=lambda text: self._progress(key, text), step=self._step,
-                                    cancelled=lambda: self.stopping.is_set() or not self.store.summary_active(key, job["created"]))
-            meta["figures_viewed"] = usage.get("images", 0)
-            meta["usage"] = usage
-            seen = f"，实际请求 {usage['requests']} 次"
-            if "available" in usage:
-                seen += f"，图片可用 {usage['available']} 张，模型看图 {meta['figures_viewed']} 张，忽略 {usage['ignored']} 张"
-            if not self.store.summary_active(key, job["created"]):
-                return  # cancelled while the model was reading
-            stem = markdown.stem
-            base = stem[3:] if stem.upper().startswith("MD_") else fallback_base(meta["creator"], meta["title"], markdown.name)
-            name = markdown_filename(base, prefix="SUM_")
-            output_root = Path(self.settings["output_root"])
-            if self.settings["storage_mode"] == "link":
-                meta["markdown_rel"] = relative_markdown(meta, output_root)
-                target = publish_file(output_root, name, key, text=render_card(meta, card, meta["language"], client.display))
-            else:
-                target = self.work_dir / key / name
-                meta["markdown_rel"] = relative_markdown(meta, None)
-                write_text(target, render_card(meta, card, meta["language"], client.display))
-            meta["mode"] = self.settings["storage_mode"]
-            self.store.update_summary(key, stage="attach", resume_stage="attach", file=str(target), card=card, meta=meta,
-                                      model=client.display, attempts=0, error="", next_try=0,
-                                      progress=f"已生成（{usage['calls']} 次调用{seen}，输入约 {usage['input']} / 输出 {usage['output']} tokens）")
-            self.log(f"AI 总结已生成：{meta['title']}（{client.display}，{usage['calls']} 次调用{seen}，"
-                     f"输入 {usage['input']} / 输出 {usage['output']} tokens）")
+            return client, meta, markdown
         elif job["stage"] == "attach":
             if not self._plugin_ready(key):
                 return
@@ -411,6 +509,8 @@ class Summarizer(threading.Thread):
             # When refreshing an existing card the earlier note stays; do not add a second one.
             note = note_html(job["meta"], job["card"], lang) if self.settings["summary_note"] and not replace else ""
             result = self.zotero.bridge("attach", kind="summary", parent_key=key, file=str(target), mode=mode,
+                                        source_key=job["meta"].get("pdf_key", ""),
+                                        markdown_key=job["meta"].get("markdown_key", ""),
                                         title=target.stem, replace_key=replace, note_html=note)
             if not result.get("path") or not Path(result["path"]).is_file():
                 raise ServiceError("未能确认总结附件路径，已保留卡片，请检查后重试。")

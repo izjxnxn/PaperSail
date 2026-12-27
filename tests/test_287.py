@@ -18,19 +18,23 @@ from zotero_mineru.config import Config
 from zotero_mineru.store import Store
 
 
+major, minor, patch = u.version(u.__version__)
+NEXT = f"{major}.{minor}.{patch + 1}"
+
+
 class TestRelease(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name)
         self.sha = hashlib.sha256(b"test").hexdigest()
-        self.name = "PaperSail-3.0.1-Setup-x64.exe"
-        self.asset = u.Asset(self.name, u.LATEST, self.sha, 4, "3.0.1")
-        self.meta = dict(tag_name="v3.0.1", assets=[
+        self.name = f"PaperSail-{NEXT}-Setup-x64.exe"
+        self.asset = u.Asset(self.name, u.LATEST, self.sha, 4, NEXT)
+        self.meta = dict(tag_name="v" + NEXT, assets=[
             dict(name=n, size=4, digest="sha256:"+self.sha) for n in
-            (self.name, "PaperSail-3.0.1-Portable-x64.zip", u.PLUGIN, "updates.json")])
-        self.plugin = dict(version="2.3.6", update_hash="sha256:"+self.sha,
-                           update_link=u.PROJECT+"/releases/download/v3.0.1/"+u.PLUGIN)
+            (self.name, f"PaperSail-{NEXT}-Portable-x64.zip", u.PLUGIN, "updates.json")])
+        self.plugin = dict(version="2.3.7", update_hash="sha256:"+self.sha,
+                           update_link=u.PROJECT+f"/releases/download/v{NEXT}/"+u.PLUGIN)
 
     def release(self):
         manifest = {"addons":{u.PLUGIN_ID:{"updates":[self.plugin]}}}
@@ -51,16 +55,16 @@ class TestRelease(unittest.TestCase):
     def test_three_assets(self):
         release = self.release()
         self.assertEqual(release.setup.sha,self.sha)
-        self.assertEqual(release.plugin.version,"2.3.6")
+        self.assertEqual(release.plugin.version,"2.3.7")
         self.assertTrue(release.portable.url.endswith("Portable-x64.zip"))
-        self.assertTrue(release.setup.url.startswith(u.PROJECT + "/releases/download/v3.0.1/"))
+        self.assertTrue(release.setup.url.startswith(u.PROJECT + f"/releases/download/v{NEXT}/"))
 
     def test_same_main_new_plugin(self):
         self.meta["tag_name"] = "v" + u.__version__
-        self.plugin["update_link"] = self.plugin["update_link"].replace("3.0.1", u.__version__)
+        self.plugin["update_link"] = self.plugin["update_link"].replace(NEXT, u.__version__)
         release = self.release()
         self.assertIsNone(release.setup)
-        self.assertEqual(release.plugin.version,"2.3.6")
+        self.assertEqual(release.plugin.version,"2.3.7")
 
     def test_unsupported_and_older(self):
         for k in ("draft","prerelease"):
@@ -130,7 +134,7 @@ class TestRelease(unittest.TestCase):
 
     def test_bridge_version_independent_of_protocol(self):
         for v,p,want in (("2.3.1",5,True),("2.3.2",5,True),("2.3.3",5,True),("2.3.5",5,True),
-                         ("2.3.6",5,False),("2.3.6",4,True),
+                         ("2.3.6",5,True),("2.3.7",5,False),("2.3.7",4,True),
                          ("2.3.4",5,True),("2.4.0",5,False),("unknown",5,False)):
             self.assertEqual(u.bridge_state({"version":v,"protocol":p})[1],want)
 
@@ -187,6 +191,6 @@ class TestMigration(unittest.TestCase):
         with self.assertRaises(sqlite3.DatabaseError):
             m.prepare(self.home)
         self.assertEqual(path.read_bytes(),b"invalid database")
-        (self.home/m.MARKER).write_text('{"version":"3.0.1"}')
+        (self.home/m.MARKER).write_text(json.dumps({"version": NEXT}))
         with self.assertRaisesRegex(ValueError,"降级"):
             m.prepare(self.home)

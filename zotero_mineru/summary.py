@@ -18,7 +18,7 @@ import json
 import re
 from contextlib import nullcontext
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .clients import ServiceError
 from .agent_client import AgentClient
@@ -243,17 +243,22 @@ def extract_figures(markdown: str, lang: str = "zh", limit: int = 30, base_dir: 
                 return base64.b64decode(target.split(",", 1)[1])
             except ValueError:
                 return None
-        if base_dir and not re.match(r"^[a-z]+:", target, re.IGNORECASE):
-            path = (base_dir / target).resolve()
-            if path.is_relative_to(base_dir.resolve()) and path.is_file() and path.stat().st_size < 30 * 1024 * 1024:
-                return path.read_bytes()
+        # Reject network, drive and parent paths before resolving a paper-supplied filename.
+        rel = PureWindowsPath(target)
+        if base_dir and not rel.anchor and ".." not in rel.parts and ":" not in target:
+            try:
+                path = (base_dir / target).resolve()
+                if path.is_relative_to(base_dir.resolve()) and path.is_file() and path.stat().st_size < 30 * 1024 * 1024:
+                    return path.read_bytes()
+            except (OSError, ValueError):
+                return None
         return None
 
     def figure(target: str) -> str:
         if target in numbers:
             return f"[{word} {numbers[target]}]" if numbers[target] else f"[{'图' if lang == 'zh' else 'figure'}]"
-        shrunk = load(target)
-        shrunk = _shrink(shrunk) if shrunk and len(figures) < limit else None
+        data = load(target) if len(figures) < limit else None
+        shrunk = _shrink(data) if data else None
         if not shrunk:
             numbers[target] = 0
             return f"[{'图' if lang == 'zh' else 'figure'}]"
@@ -523,7 +528,7 @@ def _summarize_text(client, meta, markdown, lang, depth, budget, part_tokens, ma
         if cancelled():
             raise Cancelled()
         step(usage["calls"], max(planned["calls"], usage["calls"] + 1))
-        if images:
+        if images and getattr(client, "sees_images", True):
             prompt = prompt + "\n\n" + SEEING[lang]
         try:
             answer, used = client.chat(system, prompt, max_tokens=max_output or None, images=images or None)

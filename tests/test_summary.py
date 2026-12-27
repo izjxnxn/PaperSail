@@ -172,6 +172,20 @@ class LLMClientTests(unittest.TestCase):
         with self.assertRaises(ServiceError):
             LLMClient("deepseek", "", "x", self.base)
 
+    def test_official_deepseek_models_with_and_without_vision(self):
+        self.assertTrue(LLMClient("deepseek", "test", "deepseek-flash").sees_images)
+        self.assertFalse(LLMClient("deepseek", "test", "deepseek-v4-pro").sees_images)
+        self.assertTrue(LLMClient("deepseek", "test", "deepseek-v4-pro", self.base).sees_images)
+
+    def test_oversized_or_bad_image_never_disables_vision_for_another_paper(self):
+        image = {"label": "[图 1]", "mime": "image/jpeg", "data": "QUJD"}
+        for code in [413, 400]:
+            self.server.script = [(code, {"error": {"message": "invalid image size"}})]
+            client = LLMClient("deepseek", "test", "deepseek-flash", self.base)
+            with self.assertRaises(ServiceError):
+                client.chat("s", "u", images=[image])
+            self.assertTrue(LLMClient("deepseek", "test", "deepseek-flash", self.base).sees_images)
+
     def test_images_sent_in_both_formats_and_text_only_fallback(self):
         from zotero_mineru import llm
         llm.TEXT_ONLY.clear()
@@ -184,13 +198,15 @@ class LLMClientTests(unittest.TestCase):
         LLMClient("anthropic", "ant-key", "claude-x", self.base).chat("s", "正文", images=[image])
         blocks = self.server.requests[-1][3]["messages"][0]["content"]
         self.assertEqual(blocks[3], {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"}})
-        # A text-only model (DeepSeek-style error) is remembered and the request is retried without pictures.
+        # A capability error is remembered for future clients, not other papers already in flight.
+        other = LLMClient("deepseek", "sk-test", "deepseek-flash", self.base)
         self.server.script = [(400, {"error": {"message": "Failed to deserialize the JSON body: messages[1]: unknown variant `image_url`, expected `text`"}})]
         client = LLMClient("deepseek", "sk-test", "deepseek-flash", self.base)
         text, _ = client.chat("s", "正文", images=[image])
         self.assertEqual(text, "OK")
         self.assertEqual(self.server.requests[-1][3]["messages"][1]["content"], "正文")
         self.assertFalse(client.sees_images)
+        self.assertTrue(other.sees_images)
         LLMClient("deepseek", "sk-test", "deepseek-flash", self.base).chat("s", "再来", images=[image])
         self.assertEqual(self.server.requests[-1][3]["messages"][1]["content"], "再来", "no second failed attempt")
 
