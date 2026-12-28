@@ -41,6 +41,8 @@ def translation_label(job: dict) -> str:
 def summary_label(job: dict) -> str:
     """The AI 总结 column for an unfinished card; the window turns the paper being read into a progress bar."""
     progress = job["progress"] or ""
+    if job["stage"] == "review":
+        return "待审核"
     if job["stage"] == "failed":
         return "失败，待重试"
     if job["stage"] == "attach":
@@ -502,13 +504,16 @@ class Engine(threading.Thread):
             row["md_display"] = "、".join(m["filename"] or m["title"] for m in paper["markdowns"]) or paper["md_name"]
             summary = summaries.get(paper["key"])
             row["summary_stage"] = (summary or {}).get("stage", "")
+            row["summary_refresh"] = bool(summary and summary.get("refresh_key"))
             row["summaries"] = paper.get("summaries") or self._attached_since_scan(
                 summary, (summary or {}).get("summary_path"), fetched)
             row["failed_tasks"] = {kind: j["resume_stage"] for kind, j in
                                    (("jobs", jobs.get(paper["key"])), ("summaries", summary),
                                     ("translations", translations.get(paper["key"]))) if j and j["stage"] == "failed"}
             row["conversion_stage"] = jobs.get(paper["key"], {}).get("stage", "")
-            if row["summaries"]:
+            if summary and summary.get("refresh_key") and summary["stage"] in ("queued", "review", "attach", "export"):
+                row.update(summary_status=summary_label(summary), summary_detail="重新总结 · " + (summary["error"] or summary["progress"]))
+            elif row["summaries"]:
                 row.update(summary_status="已有总结", summary_detail="、".join(s["filename"] for s in row["summaries"]))
             elif summary and summary["stage"] in ("done", "removed"):
                 row.update(summary_status="未总结", summary_detail="上次生成的总结卡片已被删除，可重新生成")

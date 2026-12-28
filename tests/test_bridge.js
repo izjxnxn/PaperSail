@@ -149,6 +149,32 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
     assert.equal(notes.length, 1);
     assert.equal((await bridge.handle(request({ ...summaryRequest, kind: "other" })))[0], 400);
 
+    // Replacement checks both files immediately before retiring the original.
+    const old = [...items.values()].find(i => i.parentID === parent.id && !i.deleted && bridge.isSummary(i));
+    const oldDigest = "a".repeat(64), newDigest = "b".repeat(64);
+    const refresh = {...summaryRequest, replace_key:old.key, note_html:"", expected_summary_sha256:oldDigest,
+        candidate_sha256:newDigest};
+    assert.equal(body(await bridge.handle(request({op:"status"}))).summary_refresh, true);
+    const savedHash = bridge.summaryDigest;
+    bridge.summaryDigest = async () => newDigest;
+    assert.equal((await bridge.handle(request(refresh)))[0], 400);
+    assert.equal(old.deleted, false);
+    let reads = 0;
+    bridge.summaryDigest = async () => (++reads === 1 ? oldDigest : "c".repeat(64));
+    assert.equal((await bridge.handle(request(refresh)))[0], 400);
+    assert.equal(old.deleted, false);
+    reads = 0;
+    bridge.summaryDigest = async () => (++reads === 1 || reads === 3 ? oldDigest : newDigest);
+    result = await bridge.handle(request(refresh));
+    assert.equal(body(result).replaced, old.key);
+    assert.equal(old.deleted, true);
+    assert.equal(notes.length, 1);
+    assert.equal([...items.values()].filter(i => !i.deleted && i.parentID === parent.id && bridge.isSummary(i)).length, 1);
+    bridge.summaryDigest = savedHash;
+    assert.equal(trashedIds.at(-1), old.id);
+    assert.equal(trashedIds.length, 2); // failed candidate and superseded original
+    trashedIds.length = 0;
+
     // Bilingual PDFs: only 双语_/译文_ PDF files, stored as PDFs, one of each per paper.
     const translation = { ...attach, kind: "translation", file: bilingual, title: "双语_Liu 等_Title" };
     assert.equal((await bridge.handle(request({ ...translation, file: disguised })))[0], 400);

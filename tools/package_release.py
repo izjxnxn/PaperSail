@@ -18,8 +18,9 @@ from zotero_mineru.resources import WORKER_ARCHIVE, WORKER_SHA256  # noqa: E402
 
 SOURCE_ROOT_FILES = ("main.py", "build.py", "README.md", "使用说明.md", "THIRD_PARTY_NOTICES.md",
                      "LICENSE", "SECURITY.md", "RELEASE_NOTES.md", "requirements.txt", "requirements-lock.txt",
-                     ".gitignore", ".gitattributes", ".github/workflows/windows-tests.yml")
-SOURCE_FOLDERS = ("zotero_mineru", "bridge", "tests", "tools", "licenses", "translate_worker")
+                     ".gitignore", ".gitattributes", "tools/package_release.py", "tools/audit_release.py",
+                     "tools/papersail-version.txt", "tools/installer.iss", "tools/fetch_licenses.py")
+SOURCE_FOLDERS = ("zotero_mineru", "bridge", "licenses", "translate_worker")
 
 
 def source_files(root=ROOT):

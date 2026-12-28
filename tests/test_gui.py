@@ -93,13 +93,26 @@ class CheckboxTests(unittest.TestCase):
         self.assertEqual((spin.minimum(), spin.value(), spin.maximum()), (1, 20, 200))
         self.assertTrue(w.summary_vision.isChecked())
         self.assertTrue(w.vision_max.isEnabled())
-        self.assertEqual(w.vision_max.value(), 30)
+        self.assertEqual(w.vision_max.value(), 0)
+        self.assertEqual(w.index_images.currentData(),"all")
+        self.assertTrue(w.vision_max.isHidden())
+        self.assertTrue(w.index_fill.isChecked())
+        w.index_images.setCurrentIndex(w.index_images.findData("sample"))
+        self.assertFalse(w.vision_max.isHidden())
+        self.assertIn("抽取 4", w.vision_max.text())
+        w.vision_max.setValue(9)
+        w.index_fen.setValue(28)
+        w.index_fill.setChecked(False)
         spin.setValue(201)
         w.summary_vision.setChecked(False)
         self.assertTrue(w.save_settings())
         saved = Config(w.config.home).data
         self.assertEqual(saved["summary_concurrency"], 200)
         self.assertFalse(saved["summary_vision"])
+        self.assertEqual(saved["summary_index_images"],"sample")
+        self.assertEqual(saved["summary_vision_max"],9)
+        self.assertEqual(saved["summary_index_fen"],28)
+        self.assertFalse(saved["summary_index_fill"])
         self.assertEqual(saved["mineru_concurrency"], 20)
         spin.setValue(0)
         self.assertEqual(spin.value(), 1)
@@ -189,7 +202,7 @@ class CheckboxTests(unittest.TestCase):
         summary.setCurrentIndex(1)
         self.assertEqual(panel.profile("dsh", "summary").effort, "off")
         w.summary_agent.setCurrentIndex(0)
-        self.assertEqual(w.summary_depth.currentData(), "deep")
+        self.assertEqual(w.summary_depth.currentData(), "index")
         self.assertEqual(w.summary_depth.findData("files"), -1)
         self.assertFalse(w.budget.isHidden())
         self.assertFalse(w.llm_provider.isHidden())
@@ -463,7 +476,8 @@ class CheckboxTests(unittest.TestCase):
         w.paper_search.clear()
         self.service.paper("PAPER0C1", "C paper 1", collections=("FOLDER0C",))
         QTest.mouseClick(w.scan_button, Qt.MouseButton.LeftButton)
-        self.wait(lambda: len(w._rows) == 6)
+        # The six preview rows can arrive before the scan for all checked folders.
+        self.wait(lambda: len(w._rows) == 6 and len(w._batch_rows) == 9 and "FOLDER0C" in w._batch_scope)
         self.assertFalse(w._prompt_pending)
         QTest.mouseClick(w.batch_button, Qt.MouseButton.LeftButton)
         self.assertEqual(len(w._rows), 9)
@@ -727,6 +741,64 @@ class CheckboxTests(unittest.TestCase):
             self.assertEqual({k for k, _ in queued[0]}, {"PAPER0" + key for key in ("A1","A2","A3","B0","B1","B2")})
             summarize.assert_any_call("enqueue", [("PAPER0B1", "B paper 1")])
         self.assertFalse(self.service.state["uploads"], "conversion first requires separate consent")
+
+    def test_deepseek_efforts_follow_provider_and_save_separately(self):
+        w = self.window
+        self.assertEqual((w.summary_effort.currentData(),w.revision_effort.currentData()),("high","high"))
+        self.assertEqual(w.summary_depth.currentData(),"index")
+        self.assertTrue(w.summary_vision.isChecked())
+        w.alias_text = "digital image correlation | 数字图像相关法"
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("deepseek"))
+        w.summary_depth.setCurrentIndex(w.summary_depth.findData("index"))
+        self.assertFalse(w.summary_effort.isHidden())
+        self.assertFalse(w.revision_effort.isHidden())
+        for combo, value in ((w.summary_effort,"low"), (w.revision_effort,"max"), (w.research_effort,"none")):
+            combo.setCurrentIndex(combo.findData(value))
+        self.assertIn("low", w._summary_notice())
+        self.assertTrue(w.save_settings())
+        data = Config(w.config.home).data
+        self.assertEqual([data[k+"_deepseek_effort"] for k in ("summary","revision","research")],["low","max","none"])
+        self.assertEqual(data["summary_aliases"],w.alias_text)
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("openai"))
+        self.assertTrue(w.summary_effort.isHidden())
+        self.assertTrue(w.revision_effort.isHidden())
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("deepseek"))
+        self.assertEqual(w.summary_effort.currentData(),"low")
+        w.summary_agent.setCurrentIndex(w.summary_agent.findData("codex"))
+        self.assertTrue(w.summary_effort.isHidden())
+
+    def test_refresh_dialog_selects_only_checked_existing_and_preserves_custom_focus(self):
+        w = self.window
+        self.assertEqual(w.summary_workflow.currentData(), "detailed")
+        w.summary_workflow.setCurrentIndex(w.summary_workflow.findData("custom"))
+        source = Path(self.service.settings["output_root"]).parent / "focus.txt"
+        source.write_text("区分实测和设定强度", encoding="utf-8-sig")
+        with mock.patch("zotero_mineru.gui.QFileDialog.getOpenFileName", return_value=(str(source), "")):
+            w.import_focus.click()
+        self.assertIn("自定义研究要求", w._summary_notice())
+        w.llm_key.setText("sk-test-key-123456")
+        self.assertTrue(w.save_settings())
+        self.assertEqual(w.config.data["summary_focus"], "区分实测和设定强度")
+        w.engine.bridge_info = {"summary_refresh":True, "protocol":5}
+        def row(n, cards=1):
+            r = dict(key=f"PAPER00{n}", title=f"Paper {n}", creator="", date="", collections="",
+                     selected=True, markdowns=[{"key":f"MARK000{n}"}],
+                     summaries=[{"key":f"CARD000{n}"}]*cards, pdf_key="", translations=[{}])
+            self.assertTrue(w._checkable(r))
+            return r
+        rows = [row(1),row(2),row(3,2),row(4,0)]
+        def confirm(dialog):
+            self.assertEqual(dialog.windowTitle(),"扫描结果 · 重新总结")
+            self.assertEqual(len(dialog.direct),2)
+            table = dialog.findChild(QTreeWidget)
+            self.assertEqual(table.topLevelItemCount(),3)
+            table.topLevelItem(1).setCheckState(0, Qt.CheckState.Unchecked)
+            self.assertEqual(len(dialog.direct),1)
+            return 1
+        with mock.patch.object(w, "smoke", False), mock.patch.object(w, "checked_rows", return_value=rows), \
+                mock.patch.object(ReviewDialog, "exec", confirm), mock.patch.object(w.summarizer,"command") as send:
+            w.resummary_btn.click()
+            send.assert_any_call("resummarize",[rows[0]])
 
     def test_review_confirm_converts_only_missing_and_chains_on_explicit_consent(self):
         w = self.window
@@ -1079,9 +1151,9 @@ class CheckboxTests(unittest.TestCase):
         self.service.state.update(protocol=5, bridge_version="2.3.1")
         w.engine.command("bridge-check")
         self.wait(lambda: "2.3.1" in w.updates.plugin.text())
-        self.assertIn("更新至 2.3.7", w.updates.plugin.text())
+        self.assertIn("更新至 2.4.0", w.updates.plugin.text())
         self.assertIn("建议更新", w.connection.text())
-        self.service.state.update(bridge_version="2.3.7")
+        self.service.state.update(bridge_version="2.4.0")
         w.engine.command("bridge-check")
         self.wait(lambda: "已匹配" in w.updates.plugin.text())
         self.assertNotIn("建议更新", w.connection.text())
@@ -1164,7 +1236,8 @@ class CheckboxTests(unittest.TestCase):
         table = self.window.table
         model = table.model()
         done = model.index(self.row("DONEMD01"), 0)
-        self.assertFalse(done.flags() & Qt.ItemFlag.ItemIsUserCheckable, "nothing left to do: no checkbox")
+        self.assertTrue(done.flags() & Qt.ItemFlag.ItemIsUserCheckable, "already summarized papers can be refreshed")
+        self.assertIn("重新总结", done.data(Qt.ItemDataRole.ToolTipRole))
         self.assertEqual(self.window._rows[self.row("DONEMD01")]["translation_status"], "已有双语")
         untranslated = model.index(self.row("NOTRANS1"), 0)
         self.assertTrue(untranslated.flags() & Qt.ItemFlag.ItemIsUserCheckable, "can still be ticked for a bilingual PDF")
@@ -1174,7 +1247,7 @@ class CheckboxTests(unittest.TestCase):
         self.assertTrue(all(model.index(n, 0).data(Qt.ItemDataRole.CheckStateRole) == Qt.CheckState.Unchecked
                             for n in range(model.rowCount()) if model.index(n, 0).flags() & Qt.ItemFlag.ItemIsUserCheckable))
         self.assertEqual(self.window._rows[self.row("LEGACY00")]["status"], "已有 Markdown", "a 1.x result is just Markdown")
-        for key in ("LEGACY00", "LEGACY02"):
+        for key in ("LEGACY00", "LEGACY02", "DONEMD01"):
             model.setData(model.index(self.row(key), 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
         table.setCurrentIndex(model.index(self.row("LEGACY01"), 0))  # highlight does not change the action
         self.window.llm_key.setText("sk-test-key-123456")

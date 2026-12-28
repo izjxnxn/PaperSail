@@ -110,14 +110,18 @@ class AgentTests(unittest.TestCase):
         c.data.update(self.settings)
         c.save()
         d = Config(self.root).data
-        self.assertEqual(request_meta(d)["destination"], self.agent.destination)
+        target = self.agent.destination + ["pdf-pages-v1", d["summary_vision_max"], "complete-index-v1",
+                                           {"mode":"all","fill":True,"fen":0}]
+        self.assertEqual(request_meta(d)["destination"], target)
+        self.assertNotEqual(request_meta(dict(d,summary_depth="deep"))["destination"], target)
+        self.assertNotEqual(request_meta(dict(d,summary_vision=False))["destination"], target)
         self.assertEqual(translation_destination(d), self.agent.destination)
         self.assertFalse(request_meta(d, auto=True)["approved"])
         d["agent_models"]["translate:codex"] = "other"
         self.assertNotEqual(translation_destination(d), self.agent.destination)
-        self.assertEqual(request_meta(d)["destination"], self.agent.destination)
+        self.assertEqual(request_meta(d)["destination"], target)
         d["agent_paths"]["codex"] = "other"
-        self.assertNotEqual(request_meta(d)["destination"], self.agent.destination)
+        self.assertNotEqual(request_meta(d)["destination"], target)
 
     def test_no_implicit_api_switch(self):
         h = Harness(self.root)

@@ -52,6 +52,9 @@ class Store:
                     attempts INTEGER NOT NULL DEFAULT 0, next_try REAL NOT NULL DEFAULT 0,
                     created REAL NOT NULL, updated REAL NOT NULL
                 );
+                -- A re-read is a separate candidate. The last published row stays usable until verified.
+                CREATE TABLE IF NOT EXISTS summary_previous AS SELECT * FROM summaries WHERE 0;
+                CREATE UNIQUE INDEX IF NOT EXISTS previous_paper ON summary_previous(key);
                 -- Bilingual PDFs (translation left, original right): queued (engine runs) -> attach -> done.
                 CREATE TABLE IF NOT EXISTS translations (
                     key TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
@@ -98,7 +101,8 @@ class Store:
         """Small, scoped rows for the UI. Never decode every card, upload URL or translation report."""
         fields = {
             "jobs": "markdown,pdf_key,exported",
-            "summaries": "file,note_key,json_extract(meta,'$.summary_path') AS summary_path",
+            "summaries": "file,note_key,json_extract(meta,'$.summary_path') AS summary_path,"
+                         "json_extract(meta,'$.refresh.key') AS refresh_key",
             "translations": "file,json_extract(meta,'$.warnings') AS warnings,json_extract(meta,'$.preview') AS preview",
         }[table]
         keys = list(keys)
@@ -272,8 +276,13 @@ class Store:
                                          "(SELECT key FROM selections WHERE enabled=1)", (time.time(), key))
                 if cursor.rowcount:
                     if table in ("summaries", "translations") and approval:
+                        new_meta = dict(approval)
+                        if table == "summaries":
+                            raw = self.db.execute("SELECT meta FROM summaries WHERE key=?", (key,)).fetchone()[0]
+                            if refresh := json.loads(raw).get("refresh"):
+                                new_meta["refresh"] = refresh
                         self.db.execute(f"UPDATE {table} SET meta=? WHERE key=? AND stage='queued'",
-                                        (json.dumps(approval), key))
+                                        (json.dumps(new_meta), key))
                     restored.add(key)
         return restored
 
@@ -282,18 +291,45 @@ class Store:
         """Queue a summary unless one is queued or running (or done, unless `again`: its card was deleted)."""
         now = time.time()
         with self.lock, self.db:
-            row = self.db.execute("SELECT stage,resume_stage FROM summaries WHERE key=?", (key,)).fetchone()
+            row = self.db.execute("SELECT stage,resume_stage,json_extract(meta,'$.refresh.key') AS refresh_key "
+                                  "FROM summaries WHERE key=?", (key,)).fetchone()
             if row and row["stage"] == "failed" and row["resume_stage"] in ("attach", "export"):
+                # A changed source or edited old card invalidates the draft. Allow a new, reviewed request.
+                if row["resume_stage"] == "export" or not row["refresh_key"] or not (meta or {}).get("refresh"):
+                    return False
+            if row and (row["stage"] in ("queued", "review", "attach", "export") or (row["stage"] == "done" and not again)):
                 return False
-            if row and (row["stage"] in ("queued", "attach", "export") or (row["stage"] == "done" and not again)):
+            if (meta or {}).get("refresh"):
+                self.db.execute("INSERT OR REPLACE INTO summary_previous SELECT * FROM summaries "
+                                "WHERE key=? AND stage='done'", (key,))
+            elif self.db.execute("SELECT 1 FROM summary_previous WHERE key=?", (key,)).fetchone():
                 return False
             self.db.execute("INSERT OR REPLACE INTO summaries (key,title,created,updated,meta) VALUES (?,?,?,?,?)",
                             (key, title, now, now, json.dumps(meta or {})))
             return True
 
+    def active_summaries(self):
+        """Use the old revision until the bridge has returned a verified new attachment."""
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM summaries WHERE stage IN ('done','export') "
+                                   "OR (stage='failed' AND resume_stage='export') "
+                                   "UNION ALL SELECT * FROM summary_previous").fetchall()
+        return self._summary_rows(rows)
+
+    def discard_review(self, key, created):
+        with self.lock, self.db:
+            if self.db.execute("DELETE FROM summaries WHERE key=? AND created=? AND stage='review'",
+                               (key, created)).rowcount:
+                self.db.execute("INSERT INTO summaries SELECT * FROM summary_previous WHERE key=?", (key,))
+                self.db.execute("DELETE FROM summary_previous WHERE key=?", (key,))
+
     def summaries(self) -> dict[str, dict]:
         with self.lock:
             rows = self.db.execute("SELECT * FROM summaries ORDER BY created").fetchall()
+        return self._summary_rows(rows)
+
+    @staticmethod
+    def _summary_rows(rows):
         result = {}
         for row in rows:
             entry = dict(row)
@@ -314,10 +350,13 @@ class Store:
         with self.lock, self.db:
             self.db.execute("UPDATE summaries SET " + ",".join(name + "=?" for name in values) + " WHERE key=?",
                             [*values.values(), key])
+            if values.get("stage") in ("export", "done"):
+                self.db.execute("DELETE FROM summary_previous WHERE key=?", (key,))
 
     def remove_summary(self, key: str) -> None:
         with self.lock, self.db:
             self.db.execute("DELETE FROM summaries WHERE key=?", (key,))
+            self.db.execute("DELETE FROM summary_previous WHERE key=?", (key,))
 
     def queued_summaries(self):
         with self.lock:
@@ -329,7 +368,10 @@ class Store:
             keep = (keep,)
         skip = " AND key NOT IN (" + ",".join("?" for _ in keep) + ")" if keep else ""
         with self.lock, self.db:
-            return self.db.execute("DELETE FROM summaries WHERE stage='queued'" + skip, tuple(keep)).rowcount
+            count = self.db.execute("DELETE FROM summaries WHERE stage='queued'" + skip, tuple(keep)).rowcount
+            self.db.execute("INSERT OR IGNORE INTO summaries SELECT * FROM summary_previous")
+            self.db.execute("DELETE FROM summary_previous WHERE key IN (SELECT key FROM summaries WHERE stage='done')")
+            return count
 
     # ------------------------------------------------------------------ bilingual PDFs
     def enqueue_translation(self, key: str, title: str, *, meta=None) -> bool:

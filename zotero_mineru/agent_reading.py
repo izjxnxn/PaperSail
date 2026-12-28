@@ -67,7 +67,7 @@ class Paper:
         def replace(match):
             target = (match["target"] or match["html_target"]).strip("<>")
             if target not in pictures:
-                if len(pictures) >= limit:
+                if limit and len(pictures) >= limit:
                     raise ServiceError(f"图片超过设置的 {limit} 张上限，请提高上限后精读。")
                 name = f"fig-{len(pictures)+1:03d}.png"
                 self.files[name] = picture(target, base)
@@ -268,11 +268,15 @@ class ReferencePass(ReadingPass):
         self.log(f"本篇会话已查阅 {name}。")
 
 
-def read_files(client, meta, markdown, *, lang, base_dir, vision_max, max_words, cancelled, log, step):
+def read_files(client, meta, markdown, *, lang, base_dir, vision_max, max_words, cancelled, log, step,
+               detailed=False, focus=""):
+    from . import study_summary
     if cancelled():
         raise Cancelled()
     paper = Paper(markdown, base_dir, meta.get("pdf_path"), vision_max)
     n, images = len(paper.parts), len(paper.pictures)
+    if detailed and not images and re.search(r"(?im)^\s*(?:图\s*\d+|fig(?:ure)?\.?\s*\d+)\s*[:：.、]", markdown):
+        raise ServiceError("正文有图题但没有可读取的图片，请先检查或重新转换全文。")
     if client.spec.key == "dsh" and images:
         raise ServiceError("此 DeepSeek Harness 接口未声明看图能力，不能核对含图论文。请选择豆包工作或 Codex。")
     log(f"准备精读 {n} 段 Markdown、{images} 张图" + ("，核对原始 PDF。" if paper.pages else "，未使用 PDF。"))
@@ -284,8 +288,13 @@ def read_files(client, meta, markdown, *, lang, base_dir, vision_max, max_words,
         if cancelled():
             raise Cancelled()
         step(index, 2)
-        prompt = card_prompt(meta, lang, max_words=max_words)
-        if index:
+        system = study_summary.SYSTEM if detailed else SYSTEM[lang]
+        if detailed:
+            numbers = list(range(1, images + 1))
+            prompt = study_summary.prompt(meta, lang, numbers, focus, draft)
+        else:
+            prompt = card_prompt(meta, lang, max_words=max_words)
+        if index and not detailed:
             source = "本轮重新读取的原始材料" if lang == "zh" else "the original files read in this session"
             prompt = CHECK[lang].format(material=source, material_short=source, template=template(lang),
                                         draft=draft, limit=max_words or 100000, body=prompt)
@@ -294,7 +303,7 @@ def read_files(client, meta, markdown, *, lang, base_dir, vision_max, max_words,
             client.requests_sent += 1
             if client.spec.key == "codex":
                 from .agent_paper_mcp import codex_read
-                message = paper.instructions(mcp=True) + SYSTEM[lang] + "\n\n" + prompt
+                message = paper.instructions(mcp=True) + system + "\n\n" + prompt
                 answer, usage = codex_read(client, reading, message)
                 audit["passes"].append(reading.finish())
                 for key in tokens:
@@ -303,7 +312,7 @@ def read_files(client, meta, markdown, *, lang, base_dir, vision_max, max_words,
                 session = AcpSession(client.spec, 1800)
                 session.cancelled = cancelled
                 try:
-                    answer, _ = session.chat(SYSTEM[lang], prompt, reading=reading)
+                    answer, _ = session.chat(system, prompt, reading=reading)
                     if not reading.session_id or reading.session_id == last_session:
                         raise ServiceError("未能确认独立精读会话。")
                     last_session = reading.session_id
@@ -316,11 +325,17 @@ def read_files(client, meta, markdown, *, lang, base_dir, vision_max, max_words,
             raise
         if cancelled():
             raise Cancelled()
-        card, missing = parse_card(answer, lang)
-        if missing or answer.count(LABELS[lang][0]) != 1:
-            raise ServiceError(f"{label}格式不完整或包含重复卡片，已停止。")
+        if detailed:
+            current = study_summary.parse_studies(answer, paper.files["paper.md"].decode("utf-8"), numbers)
+            records = study_summary.reviewed(records, current) if index else current
+        else:
+            card, missing = parse_card(answer, lang)
+            if missing or answer.count(LABELS[lang][0]) != 1:
+                raise ServiceError(f"{label}格式不完整或包含重复卡片，已停止。")
         draft = answer
-    if max_words and card_words(card) > max_words:
+    if detailed:
+        card = study_summary.project(records, lang, meta, passes=2, coverage="audited_files", segments=n)
+    elif max_words and card_words(card) > max_words:
         raise ServiceError(f"复核稿超过 {max_words} 字，未截断精读内容，请调整总结字数上限。")
     meta["reading_audit"] = audit
     if client.spec.key != "codex":

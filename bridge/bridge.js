@@ -2,7 +2,7 @@
    creation, and moving a paper's own attachments/notes to the Zotero trash. */
 var MineruBridge = {
     PROTOCOL: 5,
-    VERSION: "2.3.7",
+    VERSION: "2.4.0",
     // Same pieces Zotero uses for PDF names ("作者 - 年份 - 标题"), joined as 作者_标题.
     NAME_TEMPLATE: '{{ firstCreator suffix="_" }}{{ title truncate="100" }}',
     revision: 0,
@@ -57,7 +57,7 @@ var MineruBridge = {
             const data = request.data || {};
             if (data.op === "status") {
                 return this.reply(200, { ok: true, protocol: this.PROTOCOL, version: this.VERSION, revision: this.revision,
-                    catalog: true, standalone: true,
+                    catalog: true, standalone: true, summary_refresh: true,
                     boot: this.boot, data_directory: Zotero.DataDirectory.dir, zotero_version: Zotero.version });
             }
             if (data.op === "catalog") {
@@ -179,6 +179,12 @@ var MineruBridge = {
             item.attachmentContentType === "application/pdf" && (item.attachmentFilename || "").startsWith(prefix);
     },
 
+    async summaryDigest(path) {
+        const bytes = await IOUtils.read(path);
+        const hash = await Zotero.getMainWindow().crypto.subtle.digest("SHA-256", bytes);
+        return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+    },
+
     async attach(data, pairing) {
         const kind = data.kind || "markdown";
         if (!/^[A-Z0-9]{8}$/.test(data.parent_key) || (data.replace_key && !/^[A-Z0-9]{8}$/.test(data.replace_key))
@@ -223,6 +229,11 @@ var MineruBridge = {
         if (!permitted) throw new Error("文件不在转换软件的工作目录或输出目录中。");
 
         let replaced = null;
+        const refresh = kind === "summary" && Boolean(data.expected_summary_sha256);
+        if (refresh && (!data.replace_key || !data.markdown_key || data.note_html || !/^SUM_/i.test(file.leafName)
+            || !/^[a-f0-9]{64}$/.test(data.expected_summary_sha256) || !/^[a-f0-9]{64}$/.test(data.candidate_sha256))) {
+            throw new Error("重新总结缺少原卡片或新稿校验信息。");
+        }
         const prefix = file.leafName.slice(0, 3);
         const sameKind = item => (kind === "summary" ? this.isSummary(item)
             : pdf ? this.isTranslation(item, prefix) : this.isMarkdown(item));
@@ -240,7 +251,11 @@ var MineruBridge = {
             if (!existing || existing.deleted || !sameKind(existing)) continue;
             if (standalone && (existing.parentID || !existing.getField("title").startsWith(marker))) continue;
             const path = await existing.getFilePathAsync();
+            if (refresh && (existing.key !== data.replace_key || replaced)) {
+                throw new Error("已有总结不唯一或已更换，请重新扫描。");
+            }
             if (path && this.normalized(path).path.toLowerCase() === lower) {
+                if (refresh) throw new Error("必须先生成独立候选稿。");
                 return { key: existing.key, path, skipped: true, reason: "same_file" };
             }
             if (data.replace_key && existing.key === data.replace_key) { replaced = existing; continue; }
@@ -249,6 +264,9 @@ var MineruBridge = {
         }
 
         if (data.replace_key && !replaced) throw new Error("待更新的卡片已改变，请重新扫描。");
+        if (refresh && await this.summaryDigest(await replaced.getFilePathAsync()) !== data.expected_summary_sha256) {
+            throw new Error("旧总结内容发生变化，未替换。");
+        }
         const options = { file: file.path, parentItemID: parent.id, title: String(data.title || file.leafName).slice(0, 240),
             contentType: pdf ? "application/pdf" : "text/markdown" };
         if (!pdf) options.charset = "utf-8";
@@ -275,6 +293,31 @@ var MineruBridge = {
                 // Only retire the new attachment. A retry can reuse the saved local card.
                 item.deleted = true;
                 await item.saveTx();
+                throw error;
+            }
+        }
+        if (refresh) {
+            try {
+                const current = await item.getFilePathAsync();
+                if (!current || !this.isSummary(item) || item.parentID !== parent.id
+                    || await this.summaryDigest(current) !== data.candidate_sha256) {
+                    throw new Error("新总结附件未通过读回校验。");
+                }
+                for (const id of parent.getAttachments(false)) {
+                    const child = await Zotero.Items.getAsync(id);
+                    if (child && !child.deleted && this.isSummary(child) && child.key !== item.key && child.key !== replaced.key) {
+                        throw new Error("写回期间出现另一份总结，未替换。");
+                    }
+                }
+                if (replaced.deleted || replaced.parentID !== parent.id || !this.isSummary(replaced)
+                    || await this.summaryDigest(await replaced.getFilePathAsync()) !== data.expected_summary_sha256) {
+                    throw new Error("写回期间旧总结发生变化，未替换。");
+                }
+                await Zotero.Items.trashTx([replaced.id]);
+                return { key:item.key, path:current, skipped:false, replaced:replaced.key, note_key:"" };
+            } catch (error) {
+                // No external file is edited. Revert only this candidate on verification failure.
+                if (!replaced.deleted) await Zotero.Items.trashTx([item.id]);
                 throw error;
             }
         }

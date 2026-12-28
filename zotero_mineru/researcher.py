@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .clients import SKIP_TYPES, ServiceError, ZoteroClient, file_url_to_path, is_markdown_attachment, \
     is_summary_attachment, safe_message
-from .llm import PROVIDERS, LLMClient
+from .llm import PROVIDERS, LLMClient, effort_args
 from .markdown import fingerprint as file_digest, valid_filename, write_text
 from .research import (PROMPT_VERSION, SYSTEM, card_body, child_block, estimate_tokens, paper_block,
                        paper_label, render_map, render_markdown, review)
@@ -168,7 +168,8 @@ class Researcher(threading.Thread):
         provider, model, base = research_model(self.settings)
         if provider != "ollama" and not self.keys.get(provider):
             raise ServiceError(f"请先在“设置 → AI 论文总结”中填写 {PROVIDERS[provider][0]} 的 API Key。")
-        client = self.llm_factory(provider, self.keys.get(provider, ""), model, base)
+        client = self.llm_factory(provider, self.keys.get(provider, ""), model, base,
+                                  **effort_args(self.settings, provider, "research"))
         client.cancelled = self.cancelled.is_set
         return client
 

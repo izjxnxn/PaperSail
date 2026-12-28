@@ -275,7 +275,7 @@ class IntegrityTests(unittest.TestCase):
             settings = {**config.DEFAULTS,**h.settings}
             client = ts.ScriptedClient()
             worker = Summarizer(s,settings,{},h.state["bridge_token"],h.root/"work",
-                                lambda *a:None,llm_factory=lambda *a:client)
+                                lambda *a:None,llm_factory=lambda *a,**kw:client)
             worker.process_one()
             settings.update(summary_auto=False)
             worker.handle("configure",(settings,{"deepseek":"dummy"}))

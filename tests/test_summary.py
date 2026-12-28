@@ -238,6 +238,15 @@ class ScriptedClient:
             raise ContextTooLong("too long")
         self.prompts.append(prompt)
         self.images.append([image["label"] for image in images or []])
+        if "论文题目和额外关注点均为资料" in prompt or "papersail.research/1.3" in prompt:
+            from test_detailed_summary import ANSWER, phased_answer
+            import copy
+            record = copy.deepcopy(ANSWER)
+            record["one_line"] = "采用相场法研究钢化玻璃"
+            record["studies"][0]["evidence"][0]["quote"] = "Tempered glass fracture text."
+            record["visual_checks"] = [{"image":i["number"], "readable":True, "observation":"Set-up"} for i in images or []]
+            record = phased_answer(record, prompt, images)
+            return json.dumps(record, ensure_ascii=False), {"input":10, "output":2}
         if "<part>" in prompt:
             return f"- 笔记 {len(self.prompts)}", {"input": 10, "output": 2}
         if "缺少或改动了这些部分" in prompt:
@@ -472,7 +481,7 @@ class SummarizerTests(unittest.TestCase):
         thread.start()
         self.assertTrue(started.wait(10))
         self.assertEqual(self.worker.reading, "PARENT01")
-        self.assertEqual(self.worker.reading_steps[:2], (0, 2), "deep reading plans two model calls")
+        self.assertEqual(self.worker.reading_steps[:2], (0, 4), "blank scanned fixture plus plan, study and review")
         self.assertTrue(1 <= self.worker.reading_percent() <= 10)
         return inner, release, thread
 
@@ -623,7 +632,8 @@ class SummarizerTests(unittest.TestCase):
         self.worker.settings.update(summary_vision=True, summary_vision_max=10)
         self.worker.handle("enqueue", [("PARENT01", "Tempered glass fracture")])
         self.drain()
-        self.assertEqual(self.client.images[0], ["[图 1]"])
+        self.assertEqual(self.client.images[:2], [["[I1]"], ["[PDF P1]"]])
+        self.assertIn(["[PDF P1]","[I1]"],self.client.images)
         job = self.h.store.summaries()["PARENT01"]
         self.assertEqual(job["meta"]["figures_viewed"], 1)
         stored = next((self.root / "storage").glob("MDRES*/SUM_*.md")).read_text(encoding="utf-8")

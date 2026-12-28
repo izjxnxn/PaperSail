@@ -137,7 +137,8 @@ class FakeService(BaseHTTPRequestHandler):
             if data["op"] == "status":
                 return self.send_json({"ok": True, "protocol": state.get("protocol", 4), "data_directory": "C:\\Zotero",
                                        **({"version": state["bridge_version"]} if "bridge_version" in state else {}),
-                                       "zotero_version": "9.0.6", "boot": "test", "revision": state["revision"]})
+                                       "zotero_version": "9.0.6", "boot": "test", "revision": state["revision"],
+                                       "summary_refresh": state.get("summary_refresh", False)})
             if data["op"] == "names":
                 items = state["items"]
                 return self.send_json({"ok": True, "names": {k: items[k]["meta"]["creatorSummary"] + "_" + items[k]["data"]["title"]
@@ -193,7 +194,8 @@ class FakeService(BaseHTTPRequestHandler):
         if summary and data.get("note_html"):
             note_key = "NOTE%04d" % len(state["notes"])
             state["notes"].append({"parent": data["parent_key"], "html": data["note_html"]})
-        return self.send_json({"ok": True, "key": key, "path": str(target), "skipped": False, "note_key": note_key})
+        return self.send_json({"ok": True, "key": key, "path": str(target), "skipped": False, "note_key": note_key,
+                               "replaced":data.get("replace_key", "")})
 
     def do_PUT(self):
         state = self.server.state

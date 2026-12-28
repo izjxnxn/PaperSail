@@ -209,7 +209,7 @@ def estimate_tokens(text: str) -> int:
     return cjk + int((len(text) - cjk) / 3.5) + 1
 
 
-def _shrink(data: bytes, longest: int = 1024) -> tuple[str, bytes, int] | None:
+def _shrink(data: bytes, longest: int = 1024, *, keep_small=False) -> tuple[str, bytes, int] | None:
     """Downscale a figure for a vision model; returns (mime, bytes, pixels) or None for unreadable/tiny images."""
     try:
         from PySide6.QtCore import QBuffer, QIODevice, Qt
@@ -220,7 +220,7 @@ def _shrink(data: bytes, longest: int = 1024) -> tuple[str, bytes, int] | None:
     if not image.loadFromData(data):
         return None
     pixels = image.width() * image.height()
-    if image.width() < 120 or image.height() < 80:
+    if not keep_small and (image.width() < 120 or image.height() < 80):
         return None  # logos, icons and inline symbols carry nothing for the summary
     if max(image.width(), image.height()) > longest:
         image = image.scaled(longest, longest, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
@@ -230,8 +230,8 @@ def _shrink(data: bytes, longest: int = 1024) -> tuple[str, bytes, int] | None:
     return "image/jpeg", bytes(buffer.data()), pixels
 
 
-def extract_figures(markdown: str, lang: str = "zh", limit: int = 30, base_dir: Path | None = None,
-                    *, counts=None) -> tuple[str, list[dict]]:
+def extract_figures(markdown: str, lang: str = "zh", limit: int | None = 30, base_dir: Path | None = None,
+                    *, counts=None, detailed=False) -> tuple[str, list[dict]]:
     """Replace each figure by a numbered [图 N] marker and collect the figures (embedded or beside the file) in order."""
     figures, numbers = [], {}
     word = "图" if lang == "zh" else "Figure"
@@ -257,8 +257,8 @@ def extract_figures(markdown: str, lang: str = "zh", limit: int = 30, base_dir: 
     def figure(target: str) -> str:
         if target in numbers:
             return f"[{word} {numbers[target]}]" if numbers[target] else f"[{'图' if lang == 'zh' else 'figure'}]"
-        data = load(target) if len(figures) < limit else None
-        shrunk = _shrink(data) if data else None
+        data = load(target) if limit is None or len(figures) < limit else None
+        shrunk = _shrink(data, keep_small=True) if data and detailed else (_shrink(data) if data else None)
         if not shrunk:
             numbers[target] = 0
             return f"[{'图' if lang == 'zh' else 'figure'}]"
@@ -478,7 +478,7 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
               part_tokens: int = 30000, max_output: int | None = None, max_words: int = 3000,
               vision: bool = False, vision_max: int = 30, base_dir: Path | None = None,
               log=lambda message: None, cancelled=lambda: False,
-              step=lambda done, total: None) -> tuple[dict, dict]:
+              step=lambda done, total: None, workflow="legacy", focus="") -> tuple[dict, dict]:
     """Run the workflow; returns (card, usage).
 
     depth "deep" reads the complete paper, writes the card and checks it against the complete paper again;
@@ -490,15 +490,23 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
     """
     if hasattr(client, "cancelled"):
         client.cancelled = cancelled
+    if workflow not in ("detailed", "custom", "legacy"):
+        raise ServiceError("无法识别总结流程，请在设置中重新选择。")
+    detailed = workflow != "legacy"
+    focus = focus.strip() if workflow == "custom" else ""
     if depth == "files":
         from .agent_reading import read_files
         return read_files(client, meta, markdown, lang=lang, base_dir=base_dir, vision_max=vision_max,
-                          max_words=max_words, cancelled=cancelled, log=log, step=step)
+                          max_words=max_words, cancelled=cancelled, log=log, step=step, detailed=detailed, focus=focus)
     session = nullcontext()
     if isinstance(client, AgentClient):
         from .agent_reading import PaperSources
         session = client.paper_session(PaperSources(markdown, meta.get("pdf_path"), log))
     with session:
+        if detailed:
+            from .study_summary import read_research
+            return read_research(client, meta, markdown, lang, depth, budget, part_tokens, max_output,
+                                 vision, vision_max, base_dir, log, cancelled, step, focus)
         return _summarize_text(client, meta, markdown, lang, depth, budget, part_tokens, max_output,
                                max_words, vision, vision_max, base_dir, log, cancelled, step)
 
@@ -635,7 +643,11 @@ def render_card(meta: dict, card: dict, lang: str, model: str) -> str:
         front["reading_passes"] = len(audit["passes"])
         front["pdf_pages_checked_per_pass"] = [p["pdf_pages"] for p in audit["passes"]]
         front["source_markdown_sha256"] = audit["markdown_sha256"]
-    lines = ["---", *[f"{k}: {_yaml(v)}" for k, v in front.items()], "---", ""]
+    lines = ["---", *[f"{k}: {_yaml(v)}" for k, v in front.items()]]
+    if card.get("records"):
+        from .study_summary import record_header
+        lines.extend(record_header(card))
+    lines.extend(["---", ""])
     lines.append(("# 论文总结：" if lang == "zh" else "# Paper card: ") + meta.get("title", ""))
     lines.append("")
     info = [("作者" if lang == "zh" else "Authors", "; ".join(meta.get("authors", [])[:10])),

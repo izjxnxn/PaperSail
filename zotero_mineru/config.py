@@ -77,16 +77,20 @@ DEFAULTS = {
     "resume_switch": False,
     # AI 论文总结：服务商、各服务商的接口地址与模型（API Key 另行加密保存）。
     "llm_provider": "deepseek", "llm_bases": {}, "llm_models": {},
+    "summary_deepseek_effort": "high", "revision_deepseek_effort": "high", "research_deepseek_effort": "",
+    "summary_aliases": "",
     "summary_agent": "", "translate_agent": "", "agent_paths": {}, "agent_models": {}, "agent_efforts": {},
     "summary_language": "zh", "summary_auto": False, "summary_note": True,
+    "summary_workflow": "detailed", "summary_focus": "",
     # deep: 逐段精读全文 → 综合撰写 → 核对补全；quick: 单次通读。
     # 0 = 自动：不自行限制输入/输出长度，按模型上下文与输出上限处理；超长论文才分段（每段 summary_part_tokens）。
-    "summary_depth": "deep", "summary_part_tokens": 30000,
+    "summary_depth": "index", "summary_part_tokens": 30000,
+    "summary_index_images": "all", "summary_index_fill": True, "summary_index_fen": 0,
     "summary_budget": 0, "summary_max_output": 0,
-    # AI 总结正文字数上限（中文按字计，英文单词和数字按词计）。
+    # Preserve legacy preference only. Research records never use this truncation limit.
     "summary_max_words": 3000,
-    # 看图：把论文中的图片随全文一起发给支持看图的模型（不支持的模型自动只读文字）。
-    "summary_vision": True, "summary_vision_max": 30,
+    # 0 表示按需分批核对全部图片。保留用户已保存的非零上限。
+    "summary_vision": True, "summary_vision_max": 0,
     "summary_concurrency": DEFAULT_SUMMARY_CONCURRENCY,
     # 研究综述与新文献追踪：总开关；综述范围（勾选的分类及其全部子分类）；服务商/模型留空表示与 AI 总结相同。
     "research_enabled": False, "research_roots": [], "research_provider": "", "research_model": "",
@@ -128,6 +132,16 @@ class Config:
             self._extra = {k: v for k, v in saved.items() if k not in DEFAULTS and k not in
                            ("token_dpapi", "llm_keys_dpapi", "scholar_keys_dpapi")}
             self.data.update({key: value for key, value in saved.items() if key in DEFAULTS})
+            # Older profiles predate research workflows and stored deep as the built-in default.
+            # Respect selections made after the workflow selector became available.
+            if "summary_workflow" not in saved and saved.get("summary_depth")=="deep":
+                self.data["summary_depth"] = "index"
+            # Pre-workflow builds persisted 30 even when no sampling option was chosen.
+            if ("summary_index_images" not in saved and "summary_workflow" not in saved
+                    and saved.get("summary_vision_max")==30 and self.data["summary_depth"]=="index"):
+                self.data["summary_vision_max"] = 0
+            elif "summary_index_images" not in saved and saved.get("summary_vision_max",0):
+                self.data["summary_index_images"] = "sample"
             if saved.get("settings_version", 0) < 3:
                 # 2.1 capped output at 8192 tokens, which truncated thinking models; lengths are automatic now.
                 self.data.update(summary_budget=0, summary_max_output=0, summary_part_tokens=30000, settings_version=3)

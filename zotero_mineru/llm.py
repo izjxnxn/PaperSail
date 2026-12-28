@@ -71,12 +71,30 @@ def _context_room(message: str) -> int | None:
     return None
 
 
+DEEPSEEK_EFFORTS = {"": "服务默认", "none": "关闭思考", "low": "低", "high": "高", "max": "最高"}
+
+
+def effort_args(settings, provider, task="summary"):
+    """Keep other providers and the original service default free of DeepSeek fields."""
+    if provider != "deepseek":
+        return {}
+    value = settings.get(task + "_deepseek_effort", "")
+    if task == "revision" and value == "inherit":
+        value = settings.get("summary_deepseek_effort", "")
+    return {"deepseek_effort":value} if value else {}
+
+
 class LLMClient:
-    def __init__(self, provider: str, api_key: str, model: str, base: str = "", *, timeout: int = 600):
+    require_images = False
+    def __init__(self, provider: str, api_key: str, model: str, base: str = "", *, timeout: int = 600,
+                 deepseek_effort: str = ""):
         if provider not in PROVIDERS:
             raise ServiceError("未知的大模型服务商。")
         label, self.protocol, default_base, models = PROVIDERS[provider]
         self.provider, self.label = provider, label
+        self.deepseek_effort = deepseek_effort if provider == "deepseek" else ""
+        if self.deepseek_effort not in DEEPSEEK_EFFORTS:
+            raise ServiceError("DeepSeek 推理强度无效，请重新选择。")
         self.key = (api_key or "").strip()
         self.model = (model or "").strip() or (models[0] if models else "")
         self.base = (base or default_base).strip().rstrip("/")
@@ -101,7 +119,9 @@ class LLMClient:
 
     @property
     def display(self) -> str:
-        return f"{self.label} · {self.model}"
+        suffix = (" · "+DEEPSEEK_EFFORTS[self.deepseek_effort]+" ("+self.deepseek_effort+")"
+                  if self.deepseek_effort else "")
+        return f"{self.label} · {self.model}"+suffix
 
     def _headers(self) -> dict:
         if self.protocol == "anthropic":
@@ -140,6 +160,8 @@ class LLMClient:
         detail = safe_message(str(detail), self.key)
         if response.status_code in (401, 403):
             raise ServiceError(f"大模型 API Key 被拒绝（HTTP {response.status_code}）：{detail}", auth=True)
+        if response.status_code == 402:
+            raise ServiceError("模型服务返回 HTTP 402，请检查余额或计费状态。未自动重试。", code="billing")
         if response.status_code == 404:
             raise ServiceError(f"接口地址或模型名称不存在（HTTP 404）：{detail}")
         if response.status_code in (400, 413, 422) and any(h in detail.lower() for h in CONTEXT_HINTS):
@@ -210,6 +232,8 @@ class LLMClient:
                     # A broken or oversized figure must not turn off vision for other papers.
                     self._text_only = True
                     TEXT_ONLY.add(self._cap_key)
+                    if self.require_images:
+                        raise ServiceError("当前模型拒绝了论文图片，请选择支持视觉的模型。") from error
                     images = []
                     messages = [{"role": "user", "content": user}, *messages[1:]]
                     continue
@@ -270,12 +294,31 @@ class LLMClient:
         if not reasoning and "temperature" not in self.dropped:
             body["temperature"] = temperature
         body.update({name: value for name, value in self.extra.items() if name not in self.dropped})
+        if self.deepseek_effort:
+            # Explicit user choices must never be silently removed by optional-field negotiation.
+            if self.deepseek_effort == "none":
+                body["thinking"] = {"type":"disabled"}
+                body.pop("reasoning_effort", None)
+            else:
+                body["thinking"] = {"type":"enabled"}
+                body["reasoning_effort"] = self.deepseek_effort
         data = self._post("/chat/completions", body)
         choice = (data.get("choices") or [{}])[0]
         content = (choice.get("message") or {}).get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
         usage = data.get("usage") or {}
+        details = usage.get("completion_tokens_details") or {}
+        if self.provider == "deepseek":
+            if not all(isinstance(usage.get(k), int) for k in ("prompt_tokens", "completion_tokens")):
+                self.usage_reported = False
+            hit = usage.get("prompt_cache_hit_tokens", (usage.get("prompt_tokens_details") or {}).get("cached_tokens"))
+            if isinstance(hit, int) and 0 <= hit <= (usage.get("prompt_tokens") or 0):
+                self.cached_tokens = getattr(self, "cached_tokens", 0) + hit
+            else:
+                self.cache_unknown = True
+        if self.provider == "deepseek" and isinstance(details.get("reasoning_tokens"), int):
+            self.reasoning_tokens = getattr(self, "reasoning_tokens", 0) + details["reasoning_tokens"]
         return content, choice.get("finish_reason") in LENGTH_REASONS, \
             {"input": usage.get("prompt_tokens") or 0, "output": usage.get("completion_tokens") or 0}
 
@@ -299,4 +342,6 @@ class LLMClient:
 
     def probe(self) -> str:
         text, _ = self.chat("你是连通性测试助手。", "请只回复：OK", max_tokens=1024)
-        return f"{self.display} 连接成功，模型回复：{text[:40]}"
+        total = getattr(self, "reasoning_tokens", None)
+        suffix = f" · 推理 {total} tokens" if total is not None else ""
+        return f"{self.display} 连接成功，模型回复：{text[:40]}"+suffix

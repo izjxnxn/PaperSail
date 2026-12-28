@@ -11,7 +11,9 @@ import unittest
 from unittest import mock
 
 from test_core import Harness
-from test_summary import CARD, png_bytes
+from test_summary import png_bytes
+from test_detailed_summary import ANSWER, phased_answer
+import copy
 from zotero_mineru.clients import ServiceError
 from zotero_mineru.config import Config, DEFAULTS, summary_limit
 from zotero_mineru.llm import LLMClient
@@ -28,7 +30,7 @@ class ParallelSummaries(unittest.TestCase):
         self.addCleanup(self.h.close)
         self.store = self.h.store
         settings = {**DEFAULTS, **self.h.settings, "llm_models": {"deepseek": "deepseek-flash"},
-                    "summary_auto": True, "summary_ready": True}
+                    "summary_auto": True, "summary_ready": True, "summary_depth": "deep"}
         self.calls = defaultdict(list)
         self.clients = []
         self.photos = {}
@@ -50,12 +52,18 @@ class ParallelSummaries(unittest.TestCase):
                     raise AssertionError("test barrier timed out")
                 if outer.errors.get(key):
                     raise outer.errors[key].pop()
-                stage = "checked" if "draft-" in text else "draft"
-                reply = CARD.replace("采用相场法", f"{stage}-{key}采用相场法")
+                stage = "checked"
+                record = copy.deepcopy(ANSWER)
+                record["one_line"] = f"{stage}-{key}采用相场法"
+                record["studies"][0]["evidence"][0]["quote"] = f"Measured displacement of {key}"
+                if isinstance(content, list):
+                    record["visual_checks"] = [{"image":1, "observation":f"Sample {key}", "readable":True}]
+                response = phased_answer(record, text, [{"label":"[I1]"}])
+                reply = json.dumps(response, ensure_ascii=False)
                 return {"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]}
 
-        def client(*args):
-            api = OfflineAPI(*args)
+        def client(*args, **kwargs):
+            api = OfflineAPI(*args, **kwargs)
             self.clients.append(api)
             return api
 
@@ -134,16 +142,19 @@ class ParallelSummaries(unittest.TestCase):
         for key, job in self.store.summaries().items():
             self.assertIn("checked-" + key, job["card"]["one_line"])
             self.assertEqual(job["meta"]["figures_viewed"], 1)
-            self.assertEqual(job["meta"]["usage"]["requests"], 2)
-            first, second = self.calls[key]
-            for body in (first, second):
+            self.assertEqual(job["meta"]["usage"]["requests"], 4)
+            first, second, unit, review = self.calls[key]
+            for body in self.calls[key]:
                 self.assertEqual(body["model"], "deepseek-flash")
                 self.assertEqual(body["max_tokens"], 65536)
                 content = body["messages"][1]["content"]
-                self.assertIn(f"Measured displacement of {key}", content[0]["text"])
-                self.assertIn("[图 1]", content[0]["text"])
-                self.assertEqual(content[3]["image_url"]["url"], "data:image/jpeg;base64," + self.photos[key])
-            self.assertIn("draft-" + key, second["messages"][1]["content"][0]["text"])
+                if body is first:
+                    self.assertEqual(content[3]["image_url"]["url"], "data:image/jpeg;base64," + self.photos[key])
+                else:
+                    self.assertIn(f"Measured displacement of {key}", content)
+                    self.assertIn("[图 1]", content)
+            self.assertIn("checked-" + key, review["messages"][1]["content"])
+            self.assertIn("U1.R1",review["messages"][1]["content"])
             self.assertIn("checked-" + key, Path(job["meta"]["summary_path"]).read_text(encoding="utf-8"))
         self.assertCountEqual((r["parent_key"] for r in self.h.state["attach_requests"]), keys)
         for request in self.h.state["attach_requests"]:
@@ -180,7 +191,7 @@ class ParallelSummaries(unittest.TestCase):
         self.wait(lambda: key in self.store.queued_summaries())
         self.release.set()
         self.wait(lambda: self.store.summaries()[key]["stage"] == "done")
-        self.assertEqual(len(self.calls[key]), 3)
+        self.assertEqual(len(self.calls[key]), 4)
         self.assertNotIn(other, self.calls)
         self.assertEqual(len(self.h.state["attach_requests"]), 1)
 
@@ -204,5 +215,5 @@ class ParallelSummaries(unittest.TestCase):
         self.assertEqual(jobs[keys[1]]["stage"], "failed")
         self.store.update_summary(keys[0], next_try=0)
         self.wait(lambda: self.store.summaries()[keys[0]]["stage"] == "done")
-        self.assertEqual([len(self.calls[k]) for k in keys], [6, 1, 3, 0, 0])
+        self.assertEqual([len(self.calls[k]) for k in keys], [7, 1, 4, 0, 0])
         self.assertCountEqual([r["parent_key"] for r in self.h.state["attach_requests"]], [keys[0], keys[2]])

@@ -11,8 +11,8 @@ from .design import ItemTree
 from .store import ACTIVE
 
 
-OUTPUT = {"markdown": "Markdown 全文", "translation": "双语 PDF", "summary": "AI 总结"}
-ACTION = {"markdown": "立即转换", "translation": "立即翻译", "summary": "立即总结"}
+OUTPUT = {"markdown": "Markdown 全文", "translation": "双语 PDF", "summary": "AI 总结", "refresh": "重新总结"}
+ACTION = {"markdown": "立即转换", "translation": "立即翻译", "summary": "立即总结", "refresh": "生成候选"}
 
 
 @dataclass(frozen=True)
@@ -24,6 +24,23 @@ class Missing:
 
 def missing_items(kind, rows, *, watching, has_token):
     """Keep blocked papers in the report. Never treat a queued or failed job as an attachment."""
+    if kind == "refresh":
+        result = []
+        for row in rows:
+            if row.get("standalone") or not row.get("summaries"):
+                continue
+            reason = ""
+            if len(row["summaries"]) != 1:
+                reason = "有多份总结，请核对"
+            elif len(row.get("markdowns", [])) != 1:
+                reason = "全文不唯一" if row.get("markdowns") else "缺少全文 Markdown"
+            elif row.get("summary_stage") in ("queued", "review", "attach", "export"):
+                reason = "任务正在处理"
+            elif row.get("failed_tasks", {}).get("summaries") == "export" or (
+                    row.get("failed_tasks", {}).get("summaries") == "attach" and not row.get("summary_refresh")):
+                reason = "请重试未完成的写回"
+            result.append(Missing(row, reason))
+        return result
     field = {"markdown": "markdowns", "summary": "summaries", "translation": "translations"}[kind]
     result = []
     for row in rows:
@@ -69,7 +86,9 @@ class ReviewDialog(QDialog):
             layout.addWidget(line)
             return line
 
-        heading = paragraph(f"已检查 {total} 项，缺少 {OUTPUT[kind]} 的有 {len(missing)} 项")
+        refresh = kind == "refresh"
+        heading = paragraph(f"已检查 {total} 项，其中 {len(missing)} 项已有总结。请勾选要替换的论文。" if refresh
+                            else f"已检查 {total} 项，缺少 {OUTPUT[kind]} 的有 {len(missing)} 项")
         heading.setObjectName("section")
         folders = paragraph(scope)
         folders.setToolTip(scope)
@@ -91,6 +110,7 @@ class ReviewDialog(QDialog):
         layout.addWidget(table, 1)
         direct = []
         pending = []
+        choices = []
         for item in missing:
             row = item.paper
             state = item.reason
@@ -104,8 +124,14 @@ class ReviewDialog(QDialog):
             if kind == "translation" and len(row.get("pdfs", [])) > 1 and row.get("pdf_name"):
                 values[1] += f"  ·  {row['pdf_name']} [{row['pdf_key']}]"
             node = QTreeWidgetItem(table, values)
+            if refresh and not item.reason:
+                choices.append((node, row))
+                node.setCheckState(0, Qt.CheckState.Checked if row.get("selected") else Qt.CheckState.Unchecked)
+                node.setText(0, "重读并审核")
             for i, text in enumerate(values):
                 node.setToolTip(i, text)
+            if refresh and not item.reason:
+                node.setToolTip(0, row["summaries"][0].get("filename", ""))
             if item.convert_first and not item.reason:
                 pending.append((node, row))
         table.setSortingEnabled(True)
@@ -129,6 +155,18 @@ class ReviewDialog(QDialog):
         layout.addLayout(actions)
         count = QLabel()
         actions.addWidget(count)
+        if choices:
+            def choose(state):
+                table.blockSignals(True)
+                for node, _ in choices:
+                    node.setCheckState(0, state)
+                table.blockSignals(False)
+                update()
+            for name, state in (("全选", Qt.CheckState.Checked), ("清空", Qt.CheckState.Unchecked)):
+                pick = QPushButton(name)
+                pick.setAutoDefault(False)
+                pick.clicked.connect(lambda _, st=state: choose(st))
+                actions.addWidget(pick)
         actions.addStretch()
         cancel = QPushButton("取消" if not problem else "关闭")
         cancel.clicked.connect(self.reject)
@@ -140,11 +178,11 @@ class ReviewDialog(QDialog):
         cancel.setDefault(True)
 
         def update():
-            self.direct = direct
+            self.direct = [row for node, row in choices if node.checkState(0) == Qt.CheckState.Checked] if refresh else direct
             self.first = [row for node, row in pending] if self.convert.isChecked() else []
             for node, row in pending:
                 node.setText(0, "先转换再总结" if self.first else "待选 · 先转全文")
-            n = len(direct) + len(self.first)
+            n = len(self.direct) + len(self.first)
             count.setText(f"本次处理 {n} 项，跳过 {len(missing) - n} 项" if not problem else "本次未启动任务")
             confirm.setEnabled(bool(n) and not problem)
             confirm.setObjectName("primary" if confirm.isEnabled() else "")
@@ -153,4 +191,6 @@ class ReviewDialog(QDialog):
             confirm.setText(f"{ACTION[kind]}（{n}）" if not problem else ACTION[kind])
 
         self.convert.toggled.connect(update)
+        if refresh:
+            table.itemChanged.connect(update)
         update()
