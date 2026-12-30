@@ -1,22 +1,25 @@
-# 文舟 PaperSail 3.9.1
+# 文舟 PaperSail 4.0.0
 
-适用于 Windows 10 / 11 x64 和 Zotero 个人文库。首次使用推荐安装版，已有便携版用户也可以解压到新目录运行。
+适用于 Windows 10 / 11 x64。[安装版](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.0/PaperSail-4.0.0-Setup-x64.exe) · [完整便携版](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.0/PaperSail-4.0.0-Portable-x64.zip) · [Zotero 插件](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.0/mineru-zotero-bridge.xpi) · [SHA-256 校验文件](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.0/SHA256SUMS.txt)
 
-[安装版](https://github.com/izjxnxn/PaperSail/releases/download/v3.9.1/PaperSail-3.9.1-Setup-x64.exe) · [便携版](https://github.com/izjxnxn/PaperSail/releases/download/v3.9.1/PaperSail-3.9.1-Portable-x64.zip) · [桥接插件 2.4.0](https://github.com/izjxnxn/PaperSail/releases/download/v3.9.1/mineru-zotero-bridge.xpi) · [SHA-256](https://github.com/izjxnxn/PaperSail/releases/download/v3.9.1/SHA256SUMS.txt)
+## 升级步骤
 
-## 论文总结
+1. 备份文库和配置，从系统托盘退出文舟。安装新版，或把便携包解压到新目录。Windows 安装包未签名，请从本页下载并核对 SHA-256。
+2. 在 Zotero 的插件管理器中从文件安装 `mineru-zotero-bridge.xpi`，确认插件版本为 **2.5.0**。旧插件无法同时写入两份总结。
+3. 需要双语 PDF 时，在“设置 → 关于与更新”启用或升级至 **BabelDocWorker 2.10.0**。核对显示 **PP-DocLayoutV4**，再点“检查翻译引擎”。安装版和便携版均含引擎和版面权重，首次使用可能还需下载字体等资源。
 
-- 详细连贯总结成为默认阅读方式。按研究问题组织过程、比较条件、主要发现与局限，区分作者明示、依据原文归纳和未知。可添加自定义研究要求。
-- 默认纳入全部识别到的图表，区分直接引用与按图号匹配的线索，保留图文冲突提示。接纳的章节补读内容同步进入研究正文和索引，无需再发一次润色请求。
-- 普通总结跳过已有附件。选择“重新总结”可先生成本地候选，打开“更多操作 → 审核总结候选”对照原稿和 PDF，再确认写回。支持按需精审、逐条纠错和再验收。
+## 论文全文总结
 
-## 检索与用量
+每篇生成独立的 `SUM_ZH_作者_题名.md` 和 `SUM_EN_作者_题名.md`。从论文题名开始，只写论文内容，去掉模型署名、处理记录、检索标记和额外总结笔记。主要发现按每项工作说明结果、比较对象和证据支持范围。原文有实质内容时再写理论与模型、数值算法。
 
-- 支持九类研究内容筛选、中英文同义词扩展和本地词表。按修订版读取一个研究项、一条成果或一张图页，核对原文后再引用。
-- DeepSeek 总结推理强度默认选“高”。分段、读图、补读与精审可能增加费用。自动总结默认关闭，使用前请确认资料发送权限和服务额度。
+已有总结默认跳过，升级不会改写旧稿。主工具栏移除了“重新总结”。需要更新旧稿时，可在“更多操作”中生成候选并审核。条目存在多份 Markdown 全文时，先提示整理原文，避免无效调用。
 
-## 升级
+## 保留排版翻译
 
-从系统托盘退出旧版，备份配置、文库与输出目录。使用原 Windows 账户和数据目录。安装版和便携版均包含桥接插件 2.4.0 与 BabelDocWorker 2.9.1 引擎包。请更新 Zotero 插件并在“设置 → 关于与更新”确认版本。升级不会批量重新总结论文。
+飞桨 [PP-DocLayoutV4](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx) 在本机分析页面和阅读顺序，BabelDOC 0.8.2 使用 PDF 文字层保留原公式和排版。可以单独选择翻译模型支持的推理强度。默认关闭段内富文本样式，减少细碎样式对翻译的影响。质量报告列出疑似漏译页和片段，复杂公式、图表和短句仍需对照原文核实。
 
-Windows 程序未签名。下载后可用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 对照校验值。详见[使用手册](https://github.com/izjxnxn/PaperSail/blob/v3.9.1/使用说明.md)。
+## 格式转换
+
+没有 Markdown 全文时可先配置 MinerU，转换完成后接续中英文总结。带文字层的 PDF 可以直接做双语翻译。纯图片扫描件可在译审中使用 MinerU OCR。云端解析会上传文档，远程模型可能接收论文内容并产生费用。请先确认资料授权和服务额度。
+
+[完整使用手册](https://github.com/izjxnxn/PaperSail/blob/v4.0.0/使用说明.md)

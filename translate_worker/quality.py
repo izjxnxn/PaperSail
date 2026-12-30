@@ -6,6 +6,35 @@ from urllib.parse import urlsplit
 import pymupdf as pdf
 
 
+def author_year_regions(lines):
+    """Require a run of aligned surnames with initials, publication years and hanging indents."""
+    author = re.compile(r"^[^\W\d_][^\d,]{0,44},\s*[A-Z]\s*\.")
+    year = re.compile(r",\s*(?:19|20)\d{2}[a-z]?\.")
+    i = 0
+    while i < len(lines):
+        start, text = lines[i]
+        i += 1
+        if not author.match(text):
+            continue
+        area = pdf.Rect(start)
+        entries, dates = 1, int(bool(year.search(text)))
+        last = start
+        while i < len(lines):
+            rect, text = lines[i]
+            if not (0 < rect.y0 - last.y0 < 2 * start.height and .8 < rect.height/start.height < 1.2):
+                break
+            if abs(rect.x0-start.x0) < 2 and author.match(text):
+                entries += 1
+            elif not (2 <= rect.x0-start.x0 < 4*start.height and rect.x1 <= area.x1+5):
+                break
+            dates += int(bool(year.search(text)))
+            area |= rect
+            last = rect
+            i += 1
+        if entries >= 4 and dates >= entries/2:
+            yield area + (-1,-1,1,1)
+
+
 def restore_links(original, output):
     """Map clickable areas AND their destinations onto the actual original half.
     The document has already been limited to the requested physical pages.
@@ -181,7 +210,10 @@ def citation_commas(path, dual):
 
 def inspect_layout(source, dual, layout, audit, numbers, links, labels):
     from translate_worker.layout import radical_bars, inline_groups
+    from translate_worker.segments import copied_prose
     details, problems = [], Counter()
+    suspect_pages = []
+    bibliography = False
 
     def flag(page, kind, detail=""):
         details.append(f"第 {numbers[page]} 页  {kind}  {detail}".strip())
@@ -190,6 +222,26 @@ def inspect_layout(source, dual, layout, audit, numbers, links, labels):
     with pdf.open(source) as src, pdf.open(dual) as out:
         for i, (before, after) in enumerate(zip(src, out, strict=True)):
             half = after.rect.width/2
+            source_text = before.get_text()
+            left = pdf.Rect(0, 0, half, after.rect.height)
+            excluded = [pdf.Rect(region) for page, kind, region in layout.regions
+                        if page == i and kind in ("table", "figure", "references")]
+            for x, y, x1, y1, text, *_ in after.get_text("blocks", clip=left, flags=0, sort=True):
+                if layout.keep_references:
+                    if re.match(r"^\s*(?:[\d.IVX]+\s+)?(?:references|bibliography|参考文献)\s*(?:\n|$)", text, re.I):
+                        bibliography = True
+                    if re.match(r"^\s*(?:appendix|supplementary|附录|补充材料)", text, re.I):
+                        bibliography = False
+                if bibliography or y1 < left.height*.065 or y > left.height*.96:
+                    continue
+                center = pdf.Point((x+x1)/2, (y+y1)/2)
+                if any(center in rect for rect in excluded):
+                    continue
+                passage = copied_prose(source_text, text)
+                if passage:
+                    flag(i, "疑似英文正文漏译", f"距页顶 {y:.0f} pt  {passage}")
+                    if not suspect_pages or suspect_pages[-1] != numbers[i]:
+                        suspect_pages.append(numbers[i])
             if i in layout.inline:
                 actual = Counter(symbols for rect,symbols in inline_groups(after) if rect.x1<=half)
                 for symbols in layout.inline[i] - actual:
@@ -263,5 +315,11 @@ def inspect_layout(source, dual, layout, audit, numbers, links, labels):
                f"识别根号 {layout.counts['radicals']}  ·  修复旋转图签 {labels}  ·  断词衔接 {audit.get('joined',0)}",
                f"表格文字含中文 {translated}/{len(layout.cells)} 格（仅统计符合条件的单元格）",
                "自动筛查仅提示风险，未核定译意或全部公式。"]
-    return dict(summary=summary, details=details, links=links, audit=dict(audit),
-                warnings=[f"{k} {v} 处" for k,v in problems.items()])
+    warnings = []
+    if suspect_pages:
+        pages = "、".join(map(str, suspect_pages))
+        summary.insert(0, f"疑似漏译在原文第 {pages} 页，详见下方英文片段。")
+        warnings.append(f"疑似英文正文漏译 {problems.pop('疑似英文正文漏译')} 处（第 {pages} 页）")
+    warnings.extend(f"{k} {v} 处" for k,v in problems.items())
+    return dict(summary=summary, details=details, links=links, audit=dict(audit), warnings=warnings,
+                untranslated_text_pages=suspect_pages)

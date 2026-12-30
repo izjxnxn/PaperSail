@@ -490,7 +490,7 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
     """
     if hasattr(client, "cancelled"):
         client.cancelled = cancelled
-    if workflow not in ("detailed", "custom", "legacy"):
+    if workflow not in ("bilingual", "detailed", "custom", "legacy"):
         raise ServiceError("无法识别总结流程，请在设置中重新选择。")
     detailed = workflow != "legacy"
     focus = focus.strip() if workflow == "custom" else ""
@@ -503,6 +503,11 @@ def summarize(client, meta: dict, markdown: str, *, lang: str = "zh", depth: str
         from .agent_reading import PaperSources
         session = client.paper_session(PaperSources(markdown, meta.get("pdf_path"), log))
     with session:
+        if workflow == "bilingual":
+            from .paper_summary import summarize_pair
+            return summarize_pair(client, meta, markdown, budget=budget, part_tokens=part_tokens,
+                                  max_output=max_output, vision=vision, vision_max=vision_max,
+                                  base_dir=base_dir, log=log, cancelled=cancelled, step=step)
         if detailed:
             from .study_summary import read_research
             return read_research(client, meta, markdown, lang, depth, budget, part_tokens, max_output,

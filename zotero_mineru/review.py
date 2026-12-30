@@ -25,12 +25,13 @@ class Missing:
 def missing_items(kind, rows, *, watching, has_token):
     """Keep blocked papers in the report. Never treat a queued or failed job as an attachment."""
     if kind == "refresh":
+        from .summary_refresh import summary_set
         result = []
         for row in rows:
             if row.get("standalone") or not row.get("summaries"):
                 continue
             reason = ""
-            if len(row["summaries"]) != 1:
+            if not summary_set(row["summaries"]):
                 reason = "有多份总结，请核对"
             elif len(row.get("markdowns", [])) != 1:
                 reason = "全文不唯一" if row.get("markdowns") else "缺少全文 Markdown"
@@ -50,6 +51,8 @@ def missing_items(kind, rows, *, watching, has_token):
         convert_first = kind == "summary" and not row["markdowns"]
         if kind == "summary" and row["summary_stage"] not in ("", "done", "removed"):
             reason = row["summary_status"]
+        elif kind == "summary" and len(row["markdowns"]) > 1:
+            reason = "有多份 Markdown 全文，请核对"
         elif kind == "translation":
             if row["translation_stage"] not in ("", "done"):
                 reason = row["translation_status"]

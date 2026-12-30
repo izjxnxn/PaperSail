@@ -134,8 +134,8 @@ class TestRelease(unittest.TestCase):
 
     def test_bridge_version_independent_of_protocol(self):
         for v,p,want in (("2.3.1",5,True),("2.3.2",5,True),("2.3.3",5,True),("2.3.5",5,True),
-                         ("2.3.6",5,True),("2.4.0",5,False),("2.4.0",4,True),
-                         ("2.3.4",5,True),("2.3.7",5,True),("2.4.1",5,False),("unknown",5,False)):
+                         ("2.3.6",5,True),("2.4.0",5,True),("2.5.0",5,False),("2.5.0",4,True),
+                         ("2.3.4",5,True),("2.3.7",5,True),("2.4.1",5,True),("2.5.1",5,False),("unknown",5,False)):
             self.assertEqual(u.bridge_state({"version":v,"protocol":p})[1],want)
 
 

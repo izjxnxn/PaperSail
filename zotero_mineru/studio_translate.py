@@ -7,7 +7,7 @@ import re
 import uuid
 from collections import Counter
 
-from .llm import LLMClient
+from .llm import translation_client
 from .studio_model import MATH, SCRIPT_TEXT
 from .translation import translation_model
 
@@ -50,7 +50,7 @@ def write_terms(path, terms):
 
 def client_for(config, cancel):
     provider, model, base = translation_model(config.data)
-    client = LLMClient(provider, config.llm_keys.get(provider, ""), model, base)
+    client = translation_client(config.data, provider, config.llm_keys.get(provider, ""), model, base)
     client.cancelled = cancel.is_set
     return client
 

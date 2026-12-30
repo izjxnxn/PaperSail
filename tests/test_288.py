@@ -82,12 +82,17 @@ class EngineTests(unittest.TestCase):
             eu.state(self.home)
         self.assertFalse(r.installed_worker(self.home).is_file())
 
+    @property
+    def next_worker(self):
+        major, minor, build = eu.updates.version(r.WORKER_VERSION)
+        return f"{major}.{minor}.{build+1}"
+
     def feed(self, info=None, release=None, digest=None):
-        doc=dict(worker="2.9.2",babeldoc="0.9.1",min_app="2.8.8",protocol=1,sha256="a"*64,
-                 name="BabelDocWorker-2.9.2-Windows-x64.zip",size=123)
+        doc=dict(worker=self.next_worker,babeldoc="0.9.1",min_app="2.8.8",protocol=1,sha256="a"*64,
+                 name=f"BabelDocWorker-{self.next_worker}-Windows-x64.zip",size=123)
         doc.update(info or {})
         raw=json.dumps(doc).encode()
-        item=dict(tag_name="worker-v2.9.2",assets=[dict(name="engine.json",
+        item=dict(tag_name=f"worker-v{self.next_worker}",assets=[dict(name="engine.json",
             digest=digest or ("sha256:"+hashlib.sha256(raw).hexdigest())),
             dict(name=doc["name"],size=123,digest="sha256:"+"a"*64)])
         item.update(release or {})
@@ -96,14 +101,14 @@ class EngineTests(unittest.TestCase):
 
     def test_independent_feed(self):
         pkg=self.feed()
-        self.assertEqual(pkg.worker,"2.9.2")
-        self.assertIn('/worker-v2.9.2/',pkg.url)
+        self.assertEqual(pkg.worker,self.next_worker)
+        self.assertIn(f'/worker-v{self.next_worker}/',pkg.url)
         self.assertEqual(pkg.babel,"0.9.1")
 
     def test_incompatible_feed(self):
         current = eu.updates.__version__
         major, minor, patch = eu.updates.version(current)
-        self.assertEqual(self.feed(dict(min_app=current)).worker,"2.9.2")
+        self.assertEqual(self.feed(dict(min_app=current)).worker,self.next_worker)
         for opts in (dict(protocol=2),dict(min_app=f"{major}.{minor}.{patch+1}"),dict(worker="2.8.0")):
             self.assertEqual(self.feed(opts).worker, r.WORKER_VERSION)
 

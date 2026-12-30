@@ -10,6 +10,32 @@ UNIT = re.compile(r"(?<![\w.])([-+−]?\d+(?:\.\d+)?(?:[Ee][-+]?\d+)?)\s*"
                   r"([kMGmunµ]?Pa|[μµnmck]?m|[kM]?N|[mk]?J|[kMG]?Hz|eV|°C|K|%|[千兆吉]?赫兹?)(?!\w)", re.ASCII)
 SUFFIX = re.compile(r"(?:tion|sion|tions|sions|ment|ments|ity|ities|ical|cal|ally|ous|ence|ance|ness|ing|ings|ed|ly|able|ible|ation|ated|ative|ure|ary|ental|cies|tive|sis|cial|cient|tial|ture|ization)$")
 BATCH = "## Here is the input:"
+PROSE_WORDS = re.compile(r"[A-Za-z]{2,}")
+GRAMMAR = frozenset("the of in is are be we to that for from on with this by and an as at".split())
+
+
+def copied_prose(source, target):
+    """Find a continuous English passage copied from the source, even on a partly Chinese page."""
+    def words(value):
+        return PROSE_WORDS.findall(unicodedata.normalize("NFKC", MARKS.sub(" ", value)))
+
+    original = None
+    for part in re.split("[一-鿿]+", target):
+        if len(part) < 23:
+            continue
+        tokens = words(part)
+        if len(tokens) < 8 or not GRAMMAR.intersection(t.lower() for t in tokens):
+            continue
+        if sum(t.islower() and len(t) > 3 for t in tokens) < 2:
+            continue
+        # Author-year entries and numbered bibliographies may intentionally be left in English.
+        if re.search(r"(?i)https?://|@|\bdoi\b|^\s*\[\d+\]\s+[A-Z]|,\s*(?:19|20)\d\d[a-z]?\.", part):
+            continue
+        if original is None:
+            original = " " + " ".join(words(source)) + " "
+        if " " + " ".join(tokens) + " " in original:
+            return " ".join(part.split())[:96]
+    return ""
 
 
 def quantities(text):
@@ -186,7 +212,7 @@ class SegmentReview:
             for (left,right),terms in sorted(self.protected.items()):
                 if len(terms) != 1:
                     continue
-                pattern = r"\b"+re.escape(left)+r"\s*(<b\d+>)\s*"+re.escape(right)+r"\b"
+                pattern = r"\b"+re.escape(left)+r"\s*(<b\d+>|\{v\d+\})\s*"+re.escape(right)+r"\b"
                 match = re.search(pattern,row["input"])
                 if match and "</"+match[1][1:] not in row["input"]:
                     hints.append(f"ID {row['id']}: {match[1]} represents the original word {next(iter(terms))} in '{next(iter(terms))} {right}'.")
@@ -213,6 +239,8 @@ class SegmentReview:
                 original, translated = row["input"], outputs[row["id"]]
                 if not isinstance(translated,str) or not translated.strip():
                     raise ValueError("空译文")
+                if row.get("layout_label") in ("plain text", "paragraph", "text", "title") and copied_prose(original, translated):
+                    raise ValueError("英文正文未翻译")
                 self.check(original, translated, record)
         except (ValueError, TypeError, KeyError) as error:
             with self.lock:

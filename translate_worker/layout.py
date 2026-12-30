@@ -4,7 +4,8 @@ from collections import Counter
 
 import pymupdf as pdf
 import numpy as np
-from babeldoc.docvision.base_doclayout import YoloBox, YoloResult
+from babeldoc.docvision.base_doclayout import YoloBox
+from translate_worker.paddle_layout import ordered_result
 
 
 def radical_bars(page):
@@ -134,7 +135,7 @@ def grid_cells(page, regions):
 
 
 def reference_regions(page):
-    """Recognize a run of numbered citations on a mixed text/bibliography page.
+    """Recognize a run of citations on a mixed text/bibliography page.
 
     Work on source lines. After formula parsing [1] can be a <b1> placeholder,
     so a regular expression at the translation boundary alone misses the list.
@@ -144,6 +145,8 @@ def reference_regions(page):
         for line in block.get("lines", []):
             if line["dir"][0] > .99:
                 lines.append((pdf.Rect(line["bbox"]), "".join(s["text"] for s in line["spans"]).strip()))
+    from translate_worker.quality import author_year_regions
+    yield from author_year_regions(lines)
     groups = []
     for rect, text in lines:
         start = re.match(r"^\[(\d{1,3})\]\s+[A-Z]", text)
@@ -196,7 +199,7 @@ class PaperLayout:
                 yield page, result
                 continue
             names = dict(enumerate(result.names)) if isinstance(result.names, (tuple, list)) else dict(result.names)
-            boxes = list(result.boxes)
+            boxes = []
 
             def add(rect, label):
                 # The Rust parser expands both edges by one point when it projects model boxes.
@@ -260,4 +263,5 @@ class PaperLayout:
                     add(cell, "table_text")
                     self.cells.append((n, tuple(cell), value))
                     self.counts["table_cells"] += 1
-            yield page, YoloResult(names, boxes=boxes)
+            # Geometric corrections have priority, followed by model reading order.
+            yield page, ordered_result(names, boxes + result.boxes)

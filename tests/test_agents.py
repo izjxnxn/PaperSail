@@ -110,10 +110,9 @@ class AgentTests(unittest.TestCase):
         c.data.update(self.settings)
         c.save()
         d = Config(self.root).data
-        target = self.agent.destination + ["pdf-pages-v1", d["summary_vision_max"], "complete-index-v1",
-                                           {"mode":"all","fill":True,"fen":0}]
+        target = self.agent.destination + ["pdf-pages-v1", d["summary_vision_max"], "bilingual-article-v1", "all"]
         self.assertEqual(request_meta(d)["destination"], target)
-        self.assertNotEqual(request_meta(dict(d,summary_depth="deep"))["destination"], target)
+        self.assertNotEqual(request_meta(dict(d,summary_workflow="detailed",summary_depth="deep"))["destination"], target)
         self.assertNotEqual(request_meta(dict(d,summary_vision=False))["destination"], target)
         self.assertEqual(translation_destination(d), self.agent.destination)
         self.assertFalse(request_meta(d, auto=True)["approved"])

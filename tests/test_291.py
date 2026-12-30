@@ -125,6 +125,60 @@ class PaperTests(unittest.TestCase):
         review.review(prompt,translate)
         self.assertNotIn("Lamé",seen[1])
 
+    def test_formula_placeholders_still_get_protected_word_hints(self):
+        review = SegmentReview([])
+        review.protected = {("and","coefficients"):{"Lamé"}}
+        prompt = BATCH + json.dumps([{"id":1,"input":"and {v4}coefficients {v5}"}])
+        def send(text):
+            self.assertIn("Lamé coefficients",text)
+            return json.dumps([dict(id=1, output="和{v4}系数{v5}")])
+        review.review(prompt,send)
+
+    def test_author_year_references_on_mixed_page_and_continuation(self):
+        from translate_worker.quality import author_year_regions
+        import pymupdf as pdf
+        def reference_regions(p):
+            return author_year_regions([(pdf.Rect(line["bbox"]),line["spans"][0]["text"])
+                                        for block in p.get_text("dict")["blocks"] for line in block["lines"]])
+        with pdf.open() as doc:
+            p = doc.new_page()
+            p.insert_text((30,50), "As shown by Allen et al. (2017), these results apply to the material.")
+            p.insert_text((30,80), "References")
+            p.insert_text((30,105), "Allen, D. , 2017. A model for fracture.")
+            p.insert_text((45,117), "Journal of Mechanics 10, 1-2.")
+            p.insert_text((30,129), "Brown, K., Smith, C., 2018. Another example.")
+            self.assertFalse(list(reference_regions(p)))
+            p.insert_text((30,141), "Cruz, R . , 2020a. A third example.")
+            p.insert_text((30,153), "Dunn, I., 2020b. A fourth example.")
+            p.insert_text((30,165), "Appendix A. New results")
+            regions = list(reference_regions(p))
+            self.assertEqual(len(regions),1)
+            self.assertLess(regions[0].y0,100)
+            self.assertGreater(regions[0].y0,80)
+            self.assertLess(regions[0].y1,160)
+            p = doc.new_page()
+            for i, author in enumerate(("Ali","Baker","Chen","Davis")):
+                p.insert_text((30,55+13*i), f"{author}, F., 2018. A published paper.")
+            self.assertEqual(len(list(reference_regions(p))),1)
+
+    def test_original_english_prose_cannot_be_cached_as_success(self):
+        row = {"id":1, "layout_label":"plain text",
+               "input":"This section explains how to construct an external driving force for the material."}
+        review = SegmentReview([])
+        with self.assertRaisesRegex(ValueError, "英文"):
+            review.validate([row], json.dumps([{"id":1,"output":row["input"]}]),record=False)
+        review.check("A. Author, B. Researcher, 2020. Introduction to the study of the structure of the material.",
+                     "A. Author, B. Researcher, 2020. Introduction to the study of the structure of the material.")
+
+    def test_partial_page_prose_check_ignores_references_names_and_formulae(self):
+        from translate_worker.segments import copied_prose
+        source = "An external driving force is added to the phase-ﬁeld equation for this material."
+        self.assertTrue(copied_prose(source, "上一段译文。\n"+source.replace("ﬁ", "fi")+"\n下一段译文。"))
+        self.assertFalse(copied_prose(source, "在相场方程中引入外部驱动力。"))
+        for text in ("A. Author, B. Researcher, 2020. Introduction to the study of the structure of the material.",
+                     "A. Baker, B. Dalton and C. Dickens et al.", "x = u + v, F = 3 kN, P = 20 MPa"):
+            self.assertFalse(copied_prose(text,text))
+
     def test_recheck_does_not_lose_a_matched_table_term(self):
         from types import SimpleNamespace
         review = SegmentReview([])

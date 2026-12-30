@@ -62,8 +62,8 @@ const context = {
                 assert.equal(options.formatString, '{{ firstCreator suffix="_" }}{{ title truncate="100" }}');
                 return "Liu 等_Title " + item.key;
             },
-            async importFromFile(options) { calls.push(["import", options]); return attachment("NEWMD00" + calls.length, options.parentItemID, "C:\\Zotero\\storage\\X\\" + path.basename(options.file), options.contentType); },
-            async linkFromFile(options) { calls.push(["link", options]); return attachment("NEWMD00" + calls.length, options.parentItemID, options.file, options.contentType); },
+            async importFromFile(options) { calls.push(["import", options]); return attachment("NEWMD" + String(calls.length).padStart(3,"0"), options.parentItemID, "C:\\Zotero\\storage\\X\\" + path.basename(options.file), options.contentType); },
+            async linkFromFile(options) { calls.push(["link", options]); return attachment("NEWMD" + String(calls.length).padStart(3,"0"), options.parentItemID, options.file, options.contentType); },
         },
     },
 };
@@ -217,6 +217,31 @@ const attach = { op: "attach", parent_key: "PARENT01", file: markdown, mode: "im
     assert.equal(pdfOfFirst.deleted, true);
     assert.deepEqual(trashedIds, [pdfOfFirst.id], "uses Zotero's own move-to-trash");
 
+    const paired = regular("PAIRED01");
+    attachment("SOURCE01", paired.id, markdown);
+    const zh = path.join(work, "SUM_ZH_Title.md"), en = path.join(work, "SUM_EN_Title.md");
+    existingFiles.add(zh);
+    existingFiles.add(en);
+    const previous = attachment("OLD00001", paired.id, summary);
+    bridge.summaryDigest = async file => (file.includes("ZH_") ? "a" : file.includes("EN_") ? "b" : "c").repeat(64);
+    const dual = { op:"attach", parent_key:paired.key, mode:"import", kind:"summary", markdown_key:"SOURCE01",
+        summary_pair:[{file:zh, sha256:"a".repeat(64)}, {file:en, sha256:"b".repeat(64)}],
+        previous:[{key:previous.key, sha256:"c".repeat(64)}]};
+    const active = () => paired.getAttachments().map(id => items.get(id)).filter(i => !i.deleted && bridge.isSummary(i));
+    assert.equal(body(await bridge.handle(request({op:"status"}))).summary_pair,true);
+    assert.equal((await bridge.handle(request({...dual,previous:[]})))[0],400);
+    existingFiles.delete(en);
+    assert.equal((await bridge.handle(request(dual)))[0],400);
+    assert.deepEqual(active().map(i => i.key), [previous.key]);
+    existingFiles.add(en);
+    const accepted = body(await bridge.handle(request(dual)));
+    assert.equal(accepted.summaries.length,2);
+    assert.equal(previous.deleted,true);
+    assert.equal(active().length,2);
+    assert.deepEqual(body(await bridge.handle(request(dual))).summaries,accepted.summaries);
+    const replacement = {...dual, previous:accepted.summaries.map(c => ({key:c.key,sha256:c.sha256}))};
+    assert.equal(body(await bridge.handle(request(replacement))).summaries.length,2);
+    assert.equal(active().length,2);
     bridge.stop();
     assert.equal(context.Zotero.Server.Endpoints["/mineru-bridge/v1"], undefined);
     console.log("Bridge checks passed: auth, browser rejection, fixed operations, Zotero names, folder scope, skip existing Markdown, summary card + note, bilingual PDF kind, concurrent dedup, legacy replace, trash scope, lifecycle.");

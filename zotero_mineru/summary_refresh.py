@@ -18,26 +18,46 @@ def attachment_path(child):
     return file_url_to_path(url) or Path(data.get("path") or "")
 
 
+def summary_set(items):
+    if len(items) == 1:
+        return True
+    return len(items) == 2 and {i.get("filename", "")[:7].upper() for i in items} == {"SUM_ZH_", "SUM_EN_"}
+
+
 def snapshot(row):
     """Capture the reviewed attachment identity before dispatch, including for cards from another PC."""
-    if len(row["summaries"]) != 1 or len(row["markdowns"]) != 1:
-        raise ServiceError("需一份可读的原文 Markdown 和一份已有总结。")
-    old = row["summaries"][0]
-    path = attachment_path(old)
-    if not path.is_file() or not path.name.upper().startswith("SUM_"):
-        raise ServiceError("旧总结在本机不可读，请同步附件后重新扫描。")
-    return {"key": old["key"], "sha256": digest(path), "markdown_key": row["markdowns"][0]["key"],
+    if not summary_set(row["summaries"]) or len(row["markdowns"]) != 1:
+        raise ServiceError("需一份可读的原文 Markdown 和一份旧总结或一对中英文总结。")
+    previous = []
+    for old in row["summaries"]:
+        path = attachment_path(old)
+        if not path.is_file() or not path.name.upper().startswith("SUM_"):
+            raise ServiceError("旧总结在本机不可读，请同步附件后重新扫描。")
+        previous.append({"key": old["key"], "sha256": digest(path)})
+    return {**previous[0], "previous": previous, "markdown_key": row["markdowns"][0]["key"],
             "pdf_key": row.get("pdf_key") or ""}
 
 
-def verify_old(children, refresh):
+def verify_set(children, refresh):
     cards = [c for c in children if is_summary_attachment(c["data"])]
-    if len(cards) != 1 or cards[0]["key"] != refresh["key"]:
+    previous = refresh.get("previous", [refresh])
+    if len(cards) != len(previous) or {c["key"] for c in cards} != {o["key"] for o in previous}:
         raise ServiceError("旧总结不存在、已更换或有多份，未替换。请重新扫描。")
-    path = attachment_path(cards[0])
-    if not path.is_file() or digest(path) != refresh["sha256"]:
-        raise ServiceError("旧总结已经更改或无法读取，未替换。请重新扫描。")
-    return path, "link" if cards[0]["data"].get("linkMode") == "linked_file" else "import"
+    paths = []
+    for old in previous:
+        path = attachment_path(next(c for c in cards if c["key"] == old["key"]))
+        if not path.is_file() or digest(path) != old["sha256"]:
+            raise ServiceError("旧总结已经更改或无法读取，未替换。请重新扫描。")
+        paths.append(path)
+    modes = {"link" if c["data"].get("linkMode") == "linked_file" else "import" for c in cards}
+    if len(modes) != 1:
+        raise ServiceError("中英文旧稿的存储方式不同，请先核对。")
+    return paths, modes.pop()
+
+
+def verify_old(children, refresh):
+    paths, mode = verify_set(children, refresh)
+    return paths[0], mode
 
 
 def verify_sources(children, meta):

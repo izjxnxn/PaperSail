@@ -20,7 +20,7 @@ from pathlib import Path
 from .clients import (BILINGUAL_PREFIX, MONO_PREFIX, ServiceError, ZoteroClient, is_bilingual_attachment,
                       is_markdown_attachment, is_translated_pdf, safe_message)
 from .config import BRIDGE_TRANSLATION_PROTOCOL
-from .llm import PROVIDERS
+from .llm import PROVIDERS, TRANSLATE_EFFORTS, translation_effort
 from .agent_discovery import spec
 from .agent_translation import local_worker, cache_model, preserve_figure_labels
 from .markdown import fallback_base, page_count, publish_file, valid_filename, fingerprint
@@ -69,15 +69,39 @@ def translation_model(settings: dict) -> tuple[str, str, str]:
 
 def translation_destination(settings):
     agent = spec(settings, "translate")
-    return agent.destination if agent else list(translation_model(settings))
+    if agent:
+        return agent.destination
+    destination = list(translation_model(settings))
+    provider = destination[0]
+    effort = translation_effort(settings, provider)
+    # Keep pre-upgrade jobs valid only when their effective choice is unchanged.
+    if effort != translation_effort({}, provider):
+        destination.append(effort)
+    return destination
 
 
-def translation_display(settings):
-    agent = spec(settings, "translate")
+def translation_display(settings, *, api_only=False):
+    agent = None if api_only else spec(settings, "translate")
     if agent:
         return agent.display
     provider, model, _ = translation_model(settings)
-    return f"{PROVIDERS[provider][0]} · {model}"
+    label = f"{PROVIDERS[provider][0]} · {model}"
+    if provider in TRANSLATE_EFFORTS:
+        effort = translation_effort(settings, provider)
+        label += " · " + TRANSLATE_EFFORTS[provider][effort]
+        if effort:
+            label += f" ({effort})"
+    return label
+
+
+def effort_requires_upgrade(command, settings):
+    """Managed workers up to 2.9.1 would silently ignore a changed effort."""
+    if not command or settings.get("translate_agent") or Path(command[0]) != installed_worker():
+        return False
+    from .updates import newer
+    provider = translation_model(settings)[0]
+    return (translation_effort(settings, provider) != translation_effort({}, provider)
+            and newer("2.9.2", Path(command[0]).parent.parent.name))
 
 
 def selected_pages(value: str, total: int) -> list[int]:
@@ -231,7 +255,8 @@ class Translator(threading.Thread):
             except ValueError:
                 continue
             if event.get("type") == "ready":
-                return f"翻译引擎正常：BabelDOC {event.get('babeldoc', '')}，版面模型和字体（{event.get('fonts', 0)} 个）已就绪。"
+                layout = event.get("layout_model") or "版面模型"
+                return f"翻译引擎正常：BabelDOC {event.get('babeldoc', '')}，{layout} 和字体（{event.get('fonts', 0)} 个）已就绪。"
             if event.get("type") == "error":
                 return "翻译引擎检查失败：" + event.get("message", "")
         return f"翻译引擎检查失败（退出代码 {completed.returncode}）。"
@@ -319,7 +344,7 @@ class Translator(threading.Thread):
         secret = self.keys.get(provider, "")
         agent = spec(self.settings, "translate")
         if job["meta"].get("destination") != translation_destination(self.settings):
-            raise ServiceError("旧翻译任务或模型已改变，请核对服务商后确认重试。")
+            raise ServiceError("旧翻译任务或模型、推理强度已改变，请核对服务商后确认重试。")
         if agent:
             agent.check()
             provider, model, base = "custom", cache_model(agent, self.glossary), ""
@@ -329,6 +354,8 @@ class Translator(threading.Thread):
         command = self.command_factory()
         if not command:
             raise ServiceError(NO_ENGINE)
+        if effort_requires_upgrade(command, self.settings):
+            raise ServiceError("当前引擎不支持所选推理强度。请在设置 → 关于与更新中升级至 BabelDocWorker 2.9.2 或更高版本。")
         item = self.zotero.item(key)
         children = self._children(key)
         if any(is_bilingual_attachment(c["data"]) for c in children):
@@ -362,12 +389,15 @@ class Translator(threading.Thread):
                    "name": pdf_filename(base_name), "mono_name": pdf_filename(base_name, MONO_PREFIX),
                    "mono": self.settings.get("translate_mono", False) and not numbers,
                    "translate_tables": job["meta"].get("translate_tables", False), "source_pages": numbers,
+                   "translate_rich_text": self.settings.get("translate_rich_text", False),
                    "provider": provider, "model": model, "base": base,
                    "lang_in": "en", "lang_out": "zh", "qps": self.settings.get("translate_qps", 8),
                    "font": self.settings.get("translate_font", "serif"),
                    "keep_references": self.settings.get("translate_keep_refs", False),
                    "auto_terms": self.settings.get("translate_auto_terms", True),
                    "glossary": str(self.glossary) if self.glossary.is_file() else "", "page_count": pages}
+        if not agent and provider in TRANSLATE_EFFORTS:
+            request[f"translate_{provider}_effort"] = translation_effort(self.settings, provider)
         self._progress(key, f"启动翻译引擎（{translation_display(self.settings)}，{pages or '?'} 页）…")
         def run(token):
             (folder / "job.json").write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")

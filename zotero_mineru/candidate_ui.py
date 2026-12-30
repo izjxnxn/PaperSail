@@ -21,6 +21,11 @@ def compare(job):
         if value.startswith("---\n"):
             value = value.partition("\n---\n")[2] or value
         return value
+    if meta.get("summary_pair"):
+        old = "\n\n".join(load(path, item["sha256"]) for path, item in
+                          zip(meta["previous_paths"], meta["refresh"]["previous"]))
+        new = "\n\n".join(load(f["file"], f["sha256"]) for f in meta["summary_pair"])
+        return old, new, ""
     old = load(meta.get("previous_path"), meta["refresh"]["sha256"]) if "refresh" in meta else ""
     new = load(job["file"], meta["candidate_sha256"])
     facts, issues = [], []
@@ -119,12 +124,17 @@ class Candidates(QDialog):
         job = self.jobs[i]
         self.pdf.setEnabled(bool(job["meta"].get("pdf_path")))
         from .grounded import blocked
-        locked = blocked(job["card"]["records"])
-        self.revise.setEnabled(bool(job["meta"].get("reading_destination") and
+        pair = bool(job["meta"].get("summary_pair"))
+        self.revise.setVisible(not pair)
+        self.report.setVisible(not pair)
+        locked = not pair and blocked(job["card"]["records"])
+        self.revise.setEnabled(bool(not pair and job["meta"].get("reading_destination") and
                                     "blocking" in job["card"]["records"][0]))
         self.accept_btn.setEnabled(not locked)
         msg = "左侧为原总结，右侧为候选。关闭窗口可保留候选。"
-        if job["card"]["records"][0].get("coverage","").startswith("index_"):
+        if pair:
+            msg = "左侧为原总结，右侧依次为中英文候选。确认后同时写回两份 Markdown。"
+        elif job["card"]["records"][0].get("coverage","").startswith("index_"):
             msg += "详细总结附带检索线索。需要引用时请打开原文或按条复核。"
         self.status.setText(job["error"] or ("仍有未通过验收的项目。可选择一条成果，提供原文线索后再次核验。"
                              if locked else msg))
@@ -172,6 +182,8 @@ class Candidates(QDialog):
         if approve:
             text = ("确认已核对所有结果及冲突，并替换当前 SUM？旧稿会备份，原笔记不变。"
                     if job["meta"].get("refresh") else "确认已核对所有结果及冲突，并加入 Zotero？")
+        if approve and job["meta"].get("summary_pair"):
+            text = "确认用两份中英文总结替换当前总结？旧稿将备份并移入 Zotero 回收站。"
         if QMessageBox.question(self, "审核总结", text, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
             self.worker.command("approve_summary" if approve else "discard_summary",

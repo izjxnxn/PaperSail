@@ -30,7 +30,8 @@ class ParallelSummaries(unittest.TestCase):
         self.addCleanup(self.h.close)
         self.store = self.h.store
         settings = {**DEFAULTS, **self.h.settings, "llm_models": {"deepseek": "deepseek-flash"},
-                    "summary_auto": True, "summary_ready": True, "summary_depth": "deep"}
+                    "summary_auto": True, "summary_ready": True, "summary_depth": "deep",
+                    "summary_workflow": "detailed", "summary_note": True}
         self.calls = defaultdict(list)
         self.clients = []
         self.photos = {}
@@ -52,6 +53,10 @@ class ParallelSummaries(unittest.TestCase):
                     raise AssertionError("test barrier timed out")
                 if outer.errors.get(key):
                     raise outer.errors[key].pop()
+                if "论文材料" in text:
+                    from test_paper_summary import answer
+                    reply = answer().replace("60 MPa", f"60 MPa ({key})")
+                    return {"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]}
                 stage = "checked"
                 record = copy.deepcopy(ANSWER)
                 record["one_line"] = f"{stage}-{key}采用相场法"
@@ -126,6 +131,26 @@ class ParallelSummaries(unittest.TestCase):
             _, figures = extract_figures(text, limit=1, base_dir=self.root)
         self.assertEqual(len(figures), 1)
         read.assert_called_once_with((folder / "plot.png").resolve())
+
+    def test_concurrent_bilingual_papers_have_separate_pairs(self):
+        self.worker.settings.update(summary_workflow="bilingual", summary_depth="bilingual", summary_note=False)
+        keys = self.seed(5, pictures=True)
+        self.worker.start()
+        self.wait(lambda: len(self.calls) == len(keys))
+        self.release.set()
+        self.wait(lambda: all(j["stage"] == "done" for j in self.store.summaries().values()))
+        for key, job in self.store.summaries().items():
+            self.assertEqual(len(self.calls[key]), 1)
+            content = self.calls[key][0]["messages"][1]["content"]
+            self.assertIn("data:image/jpeg;base64," + self.photos[key],
+                          [entry["image_url"]["url"] for entry in content if entry["type"] == "image_url"])
+            for name in ("summary_path", "english_path"):
+                body = Path(job["meta"][name]).read_text("utf-8")
+                self.assertEqual(set(re.findall(r"DOC\d{5}", body)), {key})
+        self.wait(lambda: sum(event == "summary_attached" for event, _ in self.events) == len(keys))
+        self.assertEqual(len(list(self.root.rglob("SUM_*.md"))), 2 * len(keys))
+        self.assertFalse(self.h.state["notes"])
+        self.assertFalse((self.root / "output" / INDEX_JSONL).exists())
 
     def test_twenty_deep_reads_have_distinct_figures_drafts_and_attachments(self):
         keys = self.seed(21, pictures=True)

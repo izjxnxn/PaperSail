@@ -127,7 +127,9 @@ class UpdateBox(SettingsGroup):
             self.engine_stop.hide()
             return
         managed = not os.environ.get("MINERU_ZOTERO_TRANSLATOR")
+        layout = {"2.10.0": "PP-DocLayoutV4", "2.9.2": "DocLayout-YOLO", "2.9.1": "DocLayout-YOLO"}.get(ver)
         self.engine_info.setText(("BabelDocWorker " + ver + "   ·   BabelDOC " + engines.babel_version(home, ver)
+                                  + ("   ·   " + layout if layout else "")
                                   if ver else "尚未启用托管引擎") if managed else "使用外部指定的翻译引擎")
         pkg = self.candidate
         pending = not ver or updates.newer(pkg.worker, ver)

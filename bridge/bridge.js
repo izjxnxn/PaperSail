@@ -2,7 +2,7 @@
    creation, and moving a paper's own attachments/notes to the Zotero trash. */
 var MineruBridge = {
     PROTOCOL: 5,
-    VERSION: "2.4.0",
+    VERSION: "2.5.0",
     // Same pieces Zotero uses for PDF names ("作者 - 年份 - 标题"), joined as 作者_标题.
     NAME_TEMPLATE: '{{ firstCreator suffix="_" }}{{ title truncate="100" }}',
     revision: 0,
@@ -57,7 +57,7 @@ var MineruBridge = {
             const data = request.data || {};
             if (data.op === "status") {
                 return this.reply(200, { ok: true, protocol: this.PROTOCOL, version: this.VERSION, revision: this.revision,
-                    catalog: true, standalone: true, summary_refresh: true,
+                    catalog: true, standalone: true, summary_refresh: true, summary_pair: true,
                     boot: this.boot, data_directory: Zotero.DataDirectory.dir, zotero_version: Zotero.version });
             }
             if (data.op === "catalog") {
@@ -185,7 +185,56 @@ var MineruBridge = {
         return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
     },
 
-    async attach(data, pairing) {
+    async attachPair(data, pairing, parent) {
+        const files = data.summary_pair;
+        const old = data.previous || [];
+        const sha = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+        if (!data.markdown_key || data.replace_key || data.note_html || !Array.isArray(files) || files.length !== 2 ||
+            !Array.isArray(old) || old.length > 2 || new Set(old.map(o => o.key)).size !== old.length ||
+            old.some(o => !/^[A-Z0-9]{8}$/.test(o.key) || !sha(o.sha256)) ||
+            files.some((f, i) => !sha(f.sha256) || !this.normalized(f.file).leafName.startsWith(i ? "SUM_EN_" : "SUM_ZH_"))) {
+            throw new Error("中英文总结参数无效。");
+        }
+        const current = async () => {
+            const cards = [];
+            for (const id of parent.getAttachments(false)) {
+                const item = await Zotero.Items.getAsync(id);
+                if (!item || item.deleted || !this.isSummary(item)) continue;
+                const path = await item.getFilePathAsync();
+                if (!path || item.parentID !== parent.id) throw new Error("已有总结不可读。");
+                cards.push({id, key:item.key, path, sha256:await this.summaryDigest(path)});
+            }
+            return cards;
+        };
+        const match = (cards, expected) => cards.length === expected.length &&
+            expected.every(o => cards.some(c => c.key === o.key && c.sha256 === o.sha256));
+        const before = await current();
+        if (!match(before, old)) {
+            // A successful write may have lost its HTTP reply. Never create a third attachment.
+            const done = files.map((f, i) => before.find(c => c.sha256 === f.sha256 &&
+                this.normalized(c.path).leafName.startsWith(i ? "SUM_EN_" : "SUM_ZH_")));
+            if (before.length === 2 && done.every(Boolean)) return {summaries:done};
+            throw new Error("已有总结发生变化，未替换。请重新扫描。");
+        }
+        const created = [];
+        try {
+            for (const file of files) {
+                const result = await this.attach({kind:"summary", file:file.file, mode:data.mode,
+                    parent_key:parent.key, source_key:data.source_key, markdown_key:data.markdown_key,
+                    title:this.normalized(file.file).leafName.slice(0, -3)}, pairing, [...before,...created]);
+                created.push({...result, sha256:file.sha256});
+            }
+            const after = await current();
+            if (!match(after, [...before,...created])) throw new Error("中英文总结写回校验失败。");
+            if (before.length) await Zotero.Items.trashTx(before.map(c => c.id));
+            return {summaries:created.map(item => after.find(c => c.key === item.key))};
+        } catch (error) {
+            if (created.length) await Zotero.Items.trashTx(created.map(c => c.id));
+            throw error;
+        }
+    },
+
+    async attach(data, pairing, companions = null) {
         const kind = data.kind || "markdown";
         if (!/^[A-Z0-9]{8}$/.test(data.parent_key) || (data.replace_key && !/^[A-Z0-9]{8}$/.test(data.replace_key))
                 || !["import", "link"].includes(data.mode) || !["markdown", "summary", "translation"].includes(kind)) {
@@ -214,6 +263,7 @@ var MineruBridge = {
                 throw new Error("原 Markdown 已删除或移动，未添加总结。");
             }
         }
+        if (kind === "summary" && data.summary_pair) return this.attachPair(data, pairing, parent);
         const file = this.normalized(data.file);
         const pdf = kind === "translation";
         const pattern = pdf ? /^(双语|译文)_.+\.pdf$/i : /\.md$/i;
@@ -251,6 +301,13 @@ var MineruBridge = {
             if (!existing || existing.deleted || !sameKind(existing)) continue;
             if (standalone && (existing.parentID || !existing.getField("title").startsWith(marker))) continue;
             const path = await existing.getFilePathAsync();
+            if (companions) {
+                if (!companions.some(c => c.key === existing.key) ||
+                    (path && this.normalized(path).path.toLowerCase() === lower)) {
+                    throw new Error("总结附件有冲突，未替换。");
+                }
+                continue;
+            }
             if (refresh && (existing.key !== data.replace_key || replaced)) {
                 throw new Error("已有总结不唯一或已更换，请重新扫描。");
             }
@@ -279,6 +336,7 @@ var MineruBridge = {
         const item = data.mode === "link"
             ? await Zotero.Attachments.linkFromFile(options)
             : await Zotero.Attachments.importFromFile(options);
+        if (companions) return {key:item.key, id:item.id};
         let noteKey = "";
         if (kind === "summary" && data.note_html) {
             try {

@@ -102,6 +102,7 @@ class Store:
         fields = {
             "jobs": "markdown,pdf_key,exported",
             "summaries": "file,note_key,json_extract(meta,'$.summary_path') AS summary_path,"
+                         "json_extract(meta,'$.english_key') AS english_key,json_extract(meta,'$.english_path') AS english_path,"
                          "json_extract(meta,'$.refresh.key') AS refresh_key",
             "translations": "file,json_extract(meta,'$.warnings') AS warnings,json_extract(meta,'$.preview') AS preview",
         }[table]

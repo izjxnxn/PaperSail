@@ -22,6 +22,7 @@ from .markdown import fallback_base, markdown_filename, publish_file, write_text
 from .summary import Cancelled, SECTIONS, card_words, note_html, render_card, summarize
 from .summary_refresh import check_owner, digest, snapshot, verified_result, verify_old, verify_sources
 from .study_summary import canonical
+from .summary_pair import approve_pair, finish_pair, save_pair
 
 AUTHOR_TYPES = {"author", "inventor", "programmer", "artist", "presenter", "director", "interviewee", "cartographer"}
 INDEX_MD, INDEX_JSONL = "AI总结索引.md", "ai_summaries.jsonl"
@@ -44,7 +45,9 @@ def request_meta(settings, *, auto=False):
         destination += ["files", settings.get("summary_vision_max", 0)]
     elif settings.get("summary_vision", True) and settings.get("summary_workflow") != "legacy":
         destination += ["pdf-pages-v1", settings.get("summary_vision_max", 0)]
-    if settings.get("summary_depth") == "index":
+    if settings.get("summary_workflow") == "bilingual":
+        destination += ["bilingual-article-v1", settings.get("summary_index_images","all")]
+    elif settings.get("summary_depth") == "index":
         destination += ["complete-index-v1",index_options(settings)]
     if not agent and (effort := effort_args(settings, provider)):
         destination += [effort]
@@ -117,7 +120,7 @@ def write_index(store, output_root: Path, *, include="") -> None:
 def _write_index(store, output_root, include):
     entries, units, visuals = [], [], []
     for job in store.active_summaries().values():
-        if not job["card"] or not Path(job["meta"].get("summary_path", "")).name.upper().startswith("SUM_"):
+        if not job["card"] or "articles" in job["card"] or not Path(job["meta"].get("summary_path", "")).name.upper().startswith("SUM_"):
             continue
         meta, card = job["meta"], job["card"]
         records = card.get("records", [])
@@ -281,6 +284,8 @@ class Summarizer(threading.Thread):
 
     def repair(self):
         """Re-attach cards that an outdated Zotero plugin silently refused (2.1–2.3 marked them done)."""
+        if self.settings.get("summary_workflow") == "bilingual":
+            return
         for job in self.store.summaries().values():
             path = job["meta"].get("summary_path", "")
             if job["stage"] == "done" and job["card"] and path and not Path(path).name.upper().startswith("SUM_"):
@@ -298,6 +303,8 @@ class Summarizer(threading.Thread):
         try:
             info = self.zotero.bridge("status")
             ready = info.get("protocol", 0) >= BRIDGE_MIN_PROTOCOL and (not refresh or info.get("summary_refresh"))
+            if self.settings.get("summary_workflow") == "bilingual":
+                ready = ready and info.get("summary_pair")
         except ServiceError as error:
             self.store.update_summary(key, progress="等待连接 Zotero：" + str(error), next_try=time.time() + 30)
             return False
@@ -374,7 +381,7 @@ class Summarizer(threading.Thread):
             count = sum(self.store.enqueue_summary(key, title, again=True, meta=request_meta(self.settings))
                         for key, title in data)
             agent = spec(self.settings, "summary")
-            mode = {"index": "详细连贯总结", "quick": "快速通读", "files": "文件精读"}.get(self.settings["summary_depth"], "按需精审")
+            mode = {"bilingual": "中英文全文总结", "index": "详细连贯总结", "quick": "快速通读", "files": "文件精读"}.get(self.settings["summary_depth"], "按需精审")
             self.log(f"已将 {count} 篇论文加入 AI 总结队列（{agent.display if agent else self.settings['llm_provider']}，{mode}）。")
             self.emit("summaries", None)
         elif action == "probe":
@@ -465,7 +472,8 @@ class Summarizer(threading.Thread):
             meta["_checkpoints"] = self.work_dir / key / ("read-" + str(read.job["created"]))
             meta["_destination"] = request_meta(settings)["destination"]
             meta["reading_destination"] = meta["_destination"]
-            meta["_aliases"] = settings.get("summary_aliases","")
+            if workflow != "bilingual":
+                meta["_aliases"] = settings.get("summary_aliases","")
             meta["_index"] = index_options(settings)
             if workflow == "custom":
                 meta["focus_sha256"] = hashlib.sha256(settings.get("summary_focus", "").strip().encode()).hexdigest()
@@ -605,6 +613,8 @@ class Summarizer(threading.Thread):
 
     def _accept(self, job):
         meta, key = job["meta"], job["key"]
+        if meta.get("summary_pair"):
+            return approve_pair(self, job)
         from .grounded import blocked
         if blocked(job["card"]["records"]):
             raise ServiceError("有实质错误或关键材料遗漏，请先解决问题再重读。")
@@ -622,6 +632,8 @@ class Summarizer(threading.Thread):
                                   progress="已确认候选，正在复查原件")
 
     def _save(self, key, settings, model, meta, markdown, card, usage):
+        if meta.get("workflow") == "bilingual":
+            return save_pair(self, key, settings, model, meta, markdown, card, usage)
         if meta.get("refresh") and not card.get("records"):
             raise ServiceError("缺少详细研究记录，保留旧稿。")
         if meta.get("refresh"):
@@ -675,6 +687,8 @@ class Summarizer(threading.Thread):
 
     def advance(self, job: dict):
         key = job["key"]
+        if job["stage"] in ("attach", "export") and job["meta"].get("summary_pair"):
+            return finish_pair(self, job)
         if job["stage"] == "queued":
             provider = self.settings["llm_provider"]
             approval = job["meta"]
@@ -703,6 +717,9 @@ class Summarizer(threading.Thread):
                 self.store.set_selected(key, False)
                 self.emit("summary_attached", key)  # the list may not know this card yet
                 return
+            if self.settings.get("summary_workflow") == "bilingual" and sum(
+                    is_markdown_attachment(c["data"]) for c in children) > 1:
+                raise ServiceError("有多份 Markdown 全文，无法确定总结来源。请先核对附件。")
             markdown = None
             for child in children:
                 if is_markdown_attachment(child["data"]):

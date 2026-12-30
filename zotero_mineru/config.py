@@ -80,11 +80,11 @@ DEFAULTS = {
     "summary_deepseek_effort": "high", "revision_deepseek_effort": "high", "research_deepseek_effort": "",
     "summary_aliases": "",
     "summary_agent": "", "translate_agent": "", "agent_paths": {}, "agent_models": {}, "agent_efforts": {},
-    "summary_language": "zh", "summary_auto": False, "summary_note": True,
-    "summary_workflow": "detailed", "summary_focus": "",
+    "summary_language": "zh", "summary_auto": False, "summary_note": False,
+    "summary_workflow": "bilingual", "summary_focus": "",
     # deep: 逐段精读全文 → 综合撰写 → 核对补全；quick: 单次通读。
     # 0 = 自动：不自行限制输入/输出长度，按模型上下文与输出上限处理；超长论文才分段（每段 summary_part_tokens）。
-    "summary_depth": "index", "summary_part_tokens": 30000,
+    "summary_depth": "bilingual", "summary_part_tokens": 30000,
     "summary_index_images": "all", "summary_index_fill": True, "summary_index_fen": 0,
     "summary_budget": 0, "summary_max_output": 0,
     # Preserve legacy preference only. Research records never use this truncation limit.
@@ -99,6 +99,8 @@ DEFAULTS = {
     "tracking_budget": 15, "tracking_min_score": 6,
     # 保留排版翻译（双语对照 PDF，译左原右）：服务商/模型留空表示与 AI 总结相同；qps = 同时发出的翻译请求数。
     "translate_provider": "", "translate_model": "", "translate_qps": 8, "translate_font": "serif",
+    "translate_deepseek_effort": "none", "translate_openai_effort": "", "translate_custom_effort": "",
+    "translate_rich_text": False,
     "translate_keep_refs": False, "translate_auto_terms": True, "translate_mono": False,
     "translate_tables": False,
     "settings_version": 3,
@@ -160,6 +162,8 @@ class Config:
                     self.scholar_keys[name] = _dpapi(base64.b64decode(blob), True).decode("utf-8")
                 except (OSError, ValueError, RuntimeError):
                     self.load_error = "无法解密文献数据库 API Key。"
+        # The old language preference still applies to collection reports, never to the two SUM files.
+        self.data.update(summary_workflow="bilingual", summary_depth="bilingual", summary_note=False)
         self.data["mineru_concurrency"] = mineru_limit(self.data["mineru_concurrency"])
         self.data["summary_concurrency"] = summary_limit(self.data["summary_concurrency"])
         if self.data["storage_mode"] not in ("import", "link"):

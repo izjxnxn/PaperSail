@@ -23,7 +23,8 @@
 |---|---|---|
 | [BabelDOC](https://github.com/funstory-ai/BabelDOC/tree/v0.8.2) 0.8.2 | PDF 解析、版面分析、译文排版与双语 PDF 生成，含 Rust 扩展 | [AGPL-3.0](https://github.com/funstory-ai/BabelDOC/blob/v0.8.2/LICENSE)，运行时调整中文斜体字体选择，见 `translate_worker/worker.py` |
 | [PyMuPDF](https://github.com/pymupdf/PyMuPDF) / MuPDF | PDF 读写 | [AGPL-3.0](https://github.com/pymupdf/PyMuPDF/blob/main/COPYING)（或 Artifex 商业许可） |
-| DocLayout-YOLO 版面模型（BabelDOC 提供的 ONNX 版本） | 识别页面中的标题、正文、公式、图表 | [AGPL-3.0](https://github.com/opendatalab/DocLayout-YOLO)；首次使用时下载到 `%USERPROFILE%\.cache\babeldoc` |
+| [PP-DocLayoutV4 ONNX](https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx/tree/beb3488e0d7f3a3610d5dc9c2277de8fbdf40d1c) | PDF 版面分析，随翻译引擎分发的原始权重 | PaddlePaddle Authors · [Apache-2.0](licenses/Apache-2.0.txt) |
+| [PaddleX 3.8.0](https://pypi.org/project/paddlex/3.8.0/) | 阅读顺序解码，保留原模块 `paddlex/inference/models/layout_analysis/utils.py` 为 `translate_worker/paddle_order.py` | Copyright (c) 2024 PaddlePaddle Authors · [Apache-2.0](licenses/Apache-2.0.txt) |
 | 思源宋体/思源黑体、Noto、Go Noto Kurrent 等字体 | 嵌入译文 | [SIL Open Font License 1.1](https://openfontlicense.org/)；首次使用时下载 |
 | ONNX Runtime、OpenCV、NumPy、SciPy、scikit-learn、scikit-image、Hyperscan、FreeType、tiktoken、httpx、OpenAI Python 等 | BabelDOC 的依赖 | 各自许可证见 `BabelDocWorker\licenses` 和上游源码 |
 

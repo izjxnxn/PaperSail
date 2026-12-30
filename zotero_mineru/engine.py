@@ -406,7 +406,7 @@ class Engine(threading.Thread):
                 if enqueue and self._stable(paper):
                     self.store.enqueue(paper, self.options())
                     allowed.add(key)
-            if index_changed:
+            if index_changed and self.settings.get("summary_workflow") != "bilingual":
                 from .summarizer import write_index
                 write_index(self.store, Path(self.settings["output_root"]))
             self.allowed = allowed
@@ -505,8 +505,13 @@ class Engine(threading.Thread):
             summary = summaries.get(paper["key"])
             row["summary_stage"] = (summary or {}).get("stage", "")
             row["summary_refresh"] = bool(summary and summary.get("refresh_key"))
-            row["summaries"] = paper.get("summaries") or self._attached_since_scan(
-                summary, (summary or {}).get("summary_path"), fetched)
+            recent = self._attached_since_scan(summary, (summary or {}).get("summary_path"), fetched)
+            if recent and summary.get("english_key") and summary.get("english_path"):
+                path = summary["english_path"]
+                recent.append(dict(key=summary["english_key"], filename=Path(path).name, path=path))
+                row["summaries"] = recent
+            else:
+                row["summaries"] = paper.get("summaries") or recent
             row["failed_tasks"] = {kind: j["resume_stage"] for kind, j in
                                    (("jobs", jobs.get(paper["key"])), ("summaries", summary),
                                     ("translations", translations.get(paper["key"]))) if j and j["stage"] == "failed"}
@@ -601,14 +606,18 @@ class Engine(threading.Thread):
             self.store.remove_translation(paper_key)
         if "summary" in kinds:
             self.store.remove_summary(paper_key)
-            try:
-                from .summarizer import write_index
-                write_index(self.store, Path(self.settings["output_root"]))
-            except OSError as error:
-                self.log("更新 AI 总结索引失败：" + str(error))
+            if self.settings.get("summary_workflow") != "bilingual":
+                try:
+                    from .summarizer import write_index
+                    write_index(self.store, Path(self.settings["output_root"]))
+                except OSError as error:
+                    self.log("更新 AI 总结索引失败：" + str(error))
         names = "、".join(c["name"] for c in children if c["key"] in gone)
         self.log(f"已移入 Zotero 回收站：{names}" if names else "所选项目已不在 Zotero 中。")
-        self.emit("trash_done", {"paper": paper_key, "kinds": sorted(kinds)})
+        event = {"paper": paper_key, "kinds": sorted(kinds)}
+        if "summary" in kinds:
+            event["removed_summaries"] = [c["key"] for c in children if c["kind"] == "summary" and c["key"] in gone]
+        self.emit("trash_done", event)
         self.scan(enqueue=self.watching)
 
     # ------------------------------------------------------------------ job pipeline

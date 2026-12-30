@@ -181,7 +181,7 @@ def estimate_text(data):
             "按输出含推理 1.2 万与 2.4 万估算，分批、补读及实际输出可能超出。")
 
 
-def preflight(markdown, pdf=None, *, mode="all", limit=0, lang="zh", focus=""):
+def preflight(markdown, pdf=None, *, mode="all", limit=0, lang="zh", focus="", bilingual=False):
     """No application profile, external calls or writes. Same inventory as generation."""
     from .discovery import INSTRUCTIONS
     from .grounded import SYSTEM
@@ -191,6 +191,9 @@ def preflight(markdown, pdf=None, *, mode="all", limit=0, lang="zh", focus=""):
     text, figs = extract_figures(raw,lang,0 if mode=="off" else None,file.parent,counts=stats,detailed=True)
     meta = dict(pdf_path=str(pdf),pdf_sha256=True) if pdf else {}
     plan = inventory(meta,text,figs,mode=mode,limit=limit,ignored=stats["ignored"])
+    if bilingual:
+        from .paper_summary import SYSTEM as task, GUIDE
+        return dict(plan=plan, estimate=estimate(text,plan,task+GUIDE))
     anchors = passages(text)
     body = "\n".join(f"[{k}] {a['quote']}" for k,a in anchors.items())
     return dict(plan=plan, estimate=estimate(body,plan,SYSTEM+focus+INSTRUCTIONS+str(plan["selected"])),

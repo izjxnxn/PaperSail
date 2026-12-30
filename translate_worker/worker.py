@@ -35,8 +35,8 @@ else:
 # optional pymupdf.layout is importable; BabelDOC never uses it, so that import is made to fail as "not installed".
 sys.modules["pymupdf.layout"] = None
 
-PROMPT_VERSION = "zmt-291"
-WORKER_VERSION = "2.9.1"
+PROMPT_VERSION = "zmt-292"
+WORKER_VERSION = "2.10.0"
 STAGES = {  # BabelDOC stage names → what the user sees
     "Parse PDF and Create Intermediate Representation": "解析 PDF", "DetectScannedFile": "检查是否扫描版",
     "Parse Page Layout": "识别版面", "Parse Paragraphs": "识别段落", "Parse Formulas and Styles": "识别公式与样式",
@@ -44,9 +44,9 @@ STAGES = {  # BabelDOC stage names → what the user sees
     "Add Fonts": "嵌入字体", "Generate drawing instructions": "生成页面", "Subset font": "字体子集化",
     "Save PDF": "保存 PDF",
 }
-# Thinking makes translation slow and expensive without improving it; providers that reject the field get it dropped.
+# Existing optional switches for services without an explicit effort selector.
 THINKING_OFF = {
-    "deepseek": {"thinking": {"type": "disabled"}}, "zhipu": {"thinking": {"type": "disabled"}},
+    "zhipu": {"thinking": {"type": "disabled"}},
     "qwen": {"enable_thinking": False}, "siliconflow": {"enable_thinking": False},
 }
 LANGUAGES = {"zh": "Simplified Chinese (简体中文)"}
@@ -98,8 +98,8 @@ class StatsHandler(logging.Handler):
 
 def make_translator(job: dict, key: str):
     from babeldoc.translator.translator import BaseTranslator
-    from zotero_mineru.llm import LLMClient
-    from translate_worker.segments import SegmentReview, BATCH
+    from zotero_mineru.llm import translation_client, translation_effort
+    from translate_worker.segments import SegmentReview, BATCH, copied_prose
 
     class LLMTranslator(BaseTranslator):
         """BabelDOC translator that sends its prompts to the user's chosen model (OpenAI-compatible or Anthropic)."""
@@ -109,6 +109,7 @@ def make_translator(job: dict, key: str):
         def __init__(self):
             super().__init__(job["lang_in"], job["lang_out"], ignore_cache=False)
             self.add_cache_impact_parameters("model", f"{job['provider']}|{job['model']}")
+            self.add_cache_impact_parameters("effort", translation_effort(job, job["provider"]))
             self.review = SegmentReview(job.get("divisions", []))
             if job.get("glossary") and Path(job["glossary"]).is_file():
                 from zotero_mineru.markdown import fingerprint
@@ -120,6 +121,10 @@ def make_translator(job: dict, key: str):
             self.last_error = ""
             self.display = self.client().display
 
+        def get_formular_placeholder(self, placeholder_id):
+            # BabelDOC's default <b1> for a formula looks like an unclosed style tag.
+            return "{v" + str(placeholder_id) + "}"
+
         def probe(self):
             """One tiny request first: a wrong key or model fails here at once, instead of BabelDOC quietly keeping
             the original text of every paragraph."""
@@ -129,7 +134,7 @@ def make_translator(job: dict, key: str):
         def client(self):
             # One HTTP session per worker thread.
             if not hasattr(self.local, "client"):
-                client = LLMClient(job["provider"], key, job["model"], job.get("base", ""), timeout=300)
+                client = translation_client(job, job["provider"], key, job["model"], job.get("base", ""), timeout=300)
                 client.extra = dict(THINKING_OFF.get(job["provider"], {}))
                 self.local.client = client
             return self.local.client
@@ -162,7 +167,10 @@ def make_translator(job: dict, key: str):
             if BATCH in text:
                 self.review.validate(json.loads(text.rpartition(BATCH)[2]), result, record=False)
             elif "Now translate the following text:\n\n" in text:
-                self.review.check(text.rpartition("Now translate the following text:\n\n")[2], result, record=False)
+                source = text.rpartition("Now translate the following text:\n\n")[2]
+                self.review.check(source, result, record=False)
+                if copied_prose(source, result):
+                    raise ValueError("单段仍为英文原文，未缓存")
             return result
 
         def do_translate(self, text, rate_limit_params: dict = None):
@@ -170,6 +178,8 @@ def make_translator(job: dict, key: str):
                 "Translate the following text. Keep every placeholder such as {v1} and every tag such as "
                 "<b>…</b> exactly as it is. Output only the translation.\n\n" + part), job.get("keep_references", False))
             self.review.check(text, result)
+            if copied_prose(text, result):
+                raise ValueError("单段仍为英文原文，未缓存")
             return result
 
     return LLMTranslator()
@@ -384,17 +394,22 @@ def check() -> None:
     import babeldoc.format.pdf.high_level as high_level
     from babeldoc.assets import assets
 
-    emit("progress", percent=0, stage="检查翻译引擎的版面模型和字体（首次使用会下载约 300 MB）")
+    from translate_worker.paddle_layout import MODEL, PaddleLayout
+    from tiktoken import encoding_for_model
+    emit("progress", percent=0, stage=f"检查内置 {MODEL}，准备字体及字符映射")
     high_level.init()
-    assets.warmup()
+    PaddleLayout()
+    encoding_for_model("gpt-4o")
+    assets.run_coro(assets.download_all_fonts_async())
+    assets.run_coro(assets.download_all_cmaps_async())
     fonts = glyph_fonts("zh")
-    emit("ready", babeldoc=getattr(babeldoc, "__version__", ""), fonts=len(fonts),
+    emit("ready", babeldoc=getattr(babeldoc, "__version__", ""), fonts=len(fonts), layout_model=MODEL,
          cache=str(Path.home() / ".cache" / "babeldoc"))
 
 
 def translate(job: dict, key: str) -> None:
     import babeldoc.format.pdf.high_level as high_level
-    from babeldoc.docvision.doclayout import DocLayoutModel
+    from translate_worker.paddle_layout import MODEL, PaddleLayout
     from babeldoc.format.pdf.translation_config import TranslationConfig, WatermarkOutputMode
     from babeldoc.glossary import Glossary
     from babeldoc.translator.translator import set_translate_rate_limiter
@@ -415,12 +430,13 @@ def translate(job: dict, key: str) -> None:
         for page in src:
             if not page.rotation and page.cropbox == page.mediabox:
                 list(tex_words(page, translator.review.protected))
-    emit("progress", percent=0, stage="测试大模型连接")
-    translator.probe()
-    emit("progress", percent=0, stage="加载版面模型和字体")
+    emit("progress", percent=0, stage=f"加载飞桨 {MODEL} 和字体")
     patch_fonts()
     from translate_worker.layout import PaperLayout
-    layout = PaperLayout(DocLayoutModel.load_onnx(), job.get("translate_tables", False), job.get("keep_references", False))
+    keep = job.get("keep_references", False)
+    layout = PaperLayout(PaddleLayout(keep), job.get("translate_tables", False), keep)
+    emit("progress", percent=0, stage="测试大模型连接")
+    translator.probe()
     qps = max(1, int(job.get("qps", 8)))
     set_translate_rate_limiter(qps)
     glossaries, glossary_error = [], ""
@@ -445,6 +461,9 @@ def translate(job: dict, key: str) -> None:
         watermark_output_mode=WatermarkOutputMode.NoWatermark,
         qps=qps, pool_max_workers=qps, use_rich_pbar=False, report_interval=1.0,
         split_short_lines=False, primary_font_family=job.get("font", "serif"),
+        # PDF spacing may generate a separate rich-text tag pair for every space.
+        # Leave inline math to BabelDOC's formula parser in both modes.
+        disable_rich_text_translate=not job.get("translate_rich_text", False),
         auto_extract_glossary=job.get("auto_terms", True), save_auto_extracted_glossary=False,
         glossaries=glossaries or None, custom_system_prompt=system_prompt(job["lang_out"], job.get("keep_references", False)),
         disable_same_text_fallback=bool(job.get("keep_references")),
@@ -507,7 +526,7 @@ def translate(job: dict, key: str) -> None:
         report["untranslated_pages"] = [numbers[i-1] for i in report["untranslated_pages"]]
     emit("done", dual=str(final), mono=mono, seconds=round(time.time() - started), model=translator.display,
          quality=quality,
-         layout=dict(layout.counts),
+         layout=dict(layout.counts), layout_model=MODEL,
          usage=translator.usage, paragraphs={"total": stats.total, "ok": stats.ok, "fallback": stats.fallback},
          glossary_error=glossary_error, last_error=translator.last_error[:200], text_fixed=text_fixed, **report)
 
@@ -529,7 +548,9 @@ def main() -> int:
             import babeldoc
             from babeldoc import _rust_il
             from babeldoc.format.pdf import high_level
-            emit("version", worker=WORKER_VERSION, babeldoc=babeldoc.__version__, protocol=1)
+            from translate_worker.paddle_layout import MODEL, PaddleLayout
+            PaddleLayout()
+            emit("version", worker=WORKER_VERSION, babeldoc=babeldoc.__version__, protocol=1, layout_model=MODEL)
         elif args.check:
             check()
         elif args.job:
@@ -544,7 +565,7 @@ def main() -> int:
         message = ERRORS.get(type(error).__name__) or next(
             (text for key, text in ERRORS.items() if key in str(error)), "") or str(error) or type(error).__name__
         if isinstance(error, SystemExit) and not str(error).strip("0"):
-            message = "翻译引擎提前退出（可能是下载版面模型或字体失败，请检查网络/代理）。"
+            message = "翻译引擎提前退出，请检查引擎包和字体资源。"
         emit("error", message=safe_message(message, os.environ.get("ZMT_LLM_KEY", "")),
              retryable=getattr(error, "retryable", False))
         return 1

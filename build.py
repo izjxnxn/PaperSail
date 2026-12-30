@@ -32,6 +32,10 @@ def build_worker():
     if not python.is_file():
         raise RuntimeError("先按 translate_worker/requirements-lock.txt 创建 .venv-translate（见 README.md）")
     work = ROOT / "build" / "worker"
+    from translate_worker.paddle_layout import WEIGHTS, verified_path
+    weights = verified_path()
+    if weights.is_relative_to(ROOT / "dist" / "BabelDocWorker"):
+        raise RuntimeError("请用 PAPERSAIL_LAYOUT_MODEL 指定构建目录外的飞桨 ONNX 模型。")
     command = [str(python), "-m", "PyInstaller", "--noconfirm", "--clean", "--onedir", "--console",
                "--name", "BabelDocWorker", "--distpath", str(ROOT / "dist"), "--workpath", str(work),
                "--specpath", str(work), "--paths", str(ROOT), "--icon", str(ROOT / "resources" / "app.ico"),
@@ -43,6 +47,10 @@ def build_worker():
         command += ["--exclude-module", unused]
     subprocess.run([*command, str(ROOT / "translate_worker" / "worker.py")], cwd=ROOT, check=True)
     collect_worker_licenses(python)
+    target = ROOT / "dist" / "BabelDocWorker"
+    shutil.copyfile(weights, target / WEIGHTS)
+    shutil.copy2(ROOT / "licenses" / "Apache-2.0.txt", target / "licenses")
+    shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", target)
     from zotero_mineru.resources import WORKER_ARCHIVE
     (ROOT / "dist" / WORKER_ARCHIVE).unlink(missing_ok=True)
     return ROOT / "dist" / "BabelDocWorker" / "BabelDocWorker.exe"

@@ -72,6 +72,27 @@ def _context_room(message: str) -> int | None:
 
 
 DEEPSEEK_EFFORTS = {"": "服务默认", "none": "关闭思考", "low": "低", "high": "高", "max": "最高"}
+CHAT_EFFORTS = {"": "服务默认", "none": "关闭思考", "minimal": "最低", "low": "低",
+                "medium": "中", "high": "高", "xhigh": "特高", "max": "最高"}
+TRANSLATE_EFFORTS = {"deepseek": DEEPSEEK_EFFORTS, "openai": CHAT_EFFORTS, "custom": CHAT_EFFORTS}
+
+
+def translation_effort(settings, provider):
+    if provider not in TRANSLATE_EFFORTS:
+        return ""
+    value = settings.get(f"translate_{provider}_effort", "none" if provider == "deepseek" else "")
+    if value not in TRANSLATE_EFFORTS[provider]:
+        raise ServiceError("翻译推理强度无效，请重新选择。")
+    return value
+
+
+def translation_client(settings, provider, key, model, base, *, timeout=600):
+    effort = translation_effort(settings, provider)
+    client = LLMClient(provider, key, model, base, timeout=timeout,
+                       deepseek_effort=effort if provider == "deepseek" else "")
+    if provider in ("openai", "custom"):
+        client.reasoning_effort = effort
+    return client
 
 
 def effort_args(settings, provider, task="summary"):
@@ -93,6 +114,7 @@ class LLMClient:
         label, self.protocol, default_base, models = PROVIDERS[provider]
         self.provider, self.label = provider, label
         self.deepseek_effort = deepseek_effort if provider == "deepseek" else ""
+        self.reasoning_effort = ""
         if self.deepseek_effort not in DEEPSEEK_EFFORTS:
             raise ServiceError("DeepSeek 推理强度无效，请重新选择。")
         self.key = (api_key or "").strip()
@@ -121,6 +143,8 @@ class LLMClient:
     def display(self) -> str:
         suffix = (" · "+DEEPSEEK_EFFORTS[self.deepseek_effort]+" ("+self.deepseek_effort+")"
                   if self.deepseek_effort else "")
+        if self.reasoning_effort:
+            suffix = f" · {CHAT_EFFORTS[self.reasoning_effort]} ({self.reasoning_effort})"
         return f"{self.label} · {self.model}"+suffix
 
     def _headers(self) -> dict:
@@ -294,6 +318,8 @@ class LLMClient:
         if not reasoning and "temperature" not in self.dropped:
             body["temperature"] = temperature
         body.update({name: value for name, value in self.extra.items() if name not in self.dropped})
+        if self.reasoning_effort:
+            body["reasoning_effort"] = self.reasoning_effort
         if self.deepseek_effort:
             # Explicit user choices must never be silently removed by optional-field negotiation.
             if self.deepseek_effort == "none":

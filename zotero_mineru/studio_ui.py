@@ -56,7 +56,7 @@ from .studio_translate import (
     undo,
     write_terms,
 )
-from .translation import GLOSSARY, translation_model
+from .translation import GLOSSARY, translation_display
 
 
 def warn(parent, message):
@@ -661,7 +661,7 @@ class Studio(QDialog):
             if fingerprint(self.path) != self.sha:
                 raise ValueError("原文已变化，请重新打开。")
             terms = read_terms(self.terms)
-            provider, model, _ = translation_model(self.config.data)
+            model = translation_display(self.config.data, api_only=True)
         except Exception as e:
             warn(self, e)
             return
@@ -669,7 +669,7 @@ class Studio(QDialog):
             QMessageBox.question(
                 self,
                 "调用翻译 API",
-                f"使用 {provider} · {model} 处理 {len(rows)} 段，发送所选内容、相邻短句及命中术语。"
+                f"使用 {model} 处理 {len(rows)} 段，发送所选内容、相邻短句及命中术语。"
                 "可能产生 API 费用，旧译文可逐段撤销。继续吗？",
             )
             != QMessageBox.StandardButton.Yes

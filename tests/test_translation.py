@@ -149,6 +149,51 @@ endcmap"""
 
 
 class ThinkingSwitchTests(unittest.TestCase):
+    def test_translation_reasoning_request_and_studio(self):
+        from types import SimpleNamespace
+        import threading
+        from zotero_mineru.studio_translate import client_for
+        from zotero_mineru.translation import translation_destination, translation_display
+        from zotero_mineru.llm import translation_client
+        for provider, effort in (("deepseek","none"), ("deepseek",""), ("deepseek","low"),
+                                 ("deepseek","high"), ("deepseek","max"), ("openai","medium"),
+                                 ("custom","xhigh"), ("qwen","")):
+            settings = dict(DEFAULTS, translate_provider=provider, translate_model="model",
+                            llm_bases={provider:"https://example.invalid/v1"}, translate_deepseek_effort="high")
+            settings[f"translate_{provider}_effort"] = effort
+            client = client_for(SimpleNamespace(data=settings, llm_keys={provider:"test"}), threading.Event())
+            with mock.patch.object(client, "_post", return_value={"choices":[{"message":{"content":"译文"}}]}) as send:
+                client.chat("system","text")
+            body = send.call_args.args[1]
+            if provider=="deepseek" and effort:
+                self.assertEqual(body["thinking"], {"type":"disabled" if effort=="none" else "enabled"})
+            else:
+                self.assertNotIn("thinking",body)
+            if effort and effort!="none":
+                self.assertEqual(body["reasoning_effort"],effort)
+                self.assertIn(effort, translation_display(settings))
+                self.assertNotEqual(translation_destination(settings),
+                                    translation_destination({**settings,f"translate_{provider}_effort":""}))
+            else:
+                self.assertNotIn("reasoning_effort",body)
+        from zotero_mineru.clients import ServiceError
+        client = translation_client({"translate_deepseek_effort":"high"}, "deepseek", "test", "model", "")
+        with mock.patch.object(client,"_post",side_effect=ServiceError("HTTP 400 reasoning_effort")) as send:
+            with self.assertRaises(ServiceError):
+                client.chat("system","text")
+            self.assertEqual(send.call_count,1)
+
+    def test_old_worker_cannot_silently_ignore_effort(self):
+        from zotero_mineru.translation import effort_requires_upgrade
+        old = Path("engines/2.9.1/BabelDocWorker/BabelDocWorker.exe")
+        with mock.patch("zotero_mineru.translation.installed_worker",return_value=old):
+            settings = dict(DEFAULTS,translate_provider="deepseek",translate_deepseek_effort="high")
+            self.assertTrue(effort_requires_upgrade([str(old)], settings))
+            settings["translate_deepseek_effort"] = ""
+            self.assertTrue(effort_requires_upgrade([str(old)], settings))
+            settings["translate_deepseek_effort"] = "none"
+            self.assertFalse(effort_requires_upgrade([str(old)], settings))
+
     def test_a_rejected_optional_field_is_dropped_and_the_call_repeated(self):
         from zotero_mineru.clients import ServiceError
         from zotero_mineru.llm import LLMClient
@@ -290,7 +335,8 @@ class TranslatorFlowTests(unittest.TestCase):
         self.assertEqual(row["translations"][0]["filename"], "双语_Liu 等_Phase-field fracture.pdf")
 
     def test_engine_gets_the_key_by_environment_and_the_settings_in_the_job(self):
-        translator = self.translator(translate_keep_refs=True, translate_font="sans-serif")
+        translator = self.translator(translate_keep_refs=True, translate_font="sans-serif",
+                                     translate_deepseek_effort="high")
         with mock.patch("zotero_mineru.translation.shutil.rmtree"):  # keep the work folder to inspect it
             translator.handle("enqueue", [("PAPER001", "Phase-field fracture")])
             translator.process_one()
@@ -300,6 +346,7 @@ class TranslatorFlowTests(unittest.TestCase):
         self.assertNotIn("sk-test-key-123456", json.dumps(job), "the key is never written to disk")
         self.assertEqual((job["provider"], job["lang_in"], job["lang_out"], job["qps"]), ("deepseek", "en", "zh", 4))
         self.assertTrue(job["keep_references"])
+        self.assertEqual(job["translate_deepseek_effort"], "high")
         self.assertEqual(job["font"], "sans-serif")
         self.assertEqual(self.job()["stage"], "attach")
 

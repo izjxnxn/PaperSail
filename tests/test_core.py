@@ -138,6 +138,7 @@ class FakeService(BaseHTTPRequestHandler):
                 return self.send_json({"ok": True, "protocol": state.get("protocol", 4), "data_directory": "C:\\Zotero",
                                        **({"version": state["bridge_version"]} if "bridge_version" in state else {}),
                                        "zotero_version": "9.0.6", "boot": "test", "revision": state["revision"],
+                                       "summary_pair": state.get("summary_pair", True),
                                        "summary_refresh": state.get("summary_refresh", False)})
             if data["op"] == "names":
                 items = state["items"]
@@ -167,6 +168,23 @@ class FakeService(BaseHTTPRequestHandler):
         kind = data.get("kind", "markdown")
         summary = kind == "summary"
         content_type = "application/pdf" if kind == "translation" else "text/markdown"
+        if summary and data.get("summary_pair"):
+            pair = []
+            for n, entry in enumerate(data["summary_pair"]):
+                key = "PA%05d%d" % (len(state["attach_requests"]), n)
+                target = Path(entry["file"])
+                if data["mode"] == "import":
+                    stored = state["root"] / "storage" / key / target.name
+                    stored.parent.mkdir(parents=True)
+                    shutil.copy2(target, stored)
+                    target = stored
+                items[key] = item(key, "attachment", parentItem=data["parent_key"], contentType=content_type,
+                                  linkMode="imported_file" if data["mode"]=="import" else "linked_file",
+                                  filename=target.name, title=target.stem, href=target.as_uri())
+                pair.append(dict(key=key, path=str(target)))
+            for previous in data.get("previous", []):
+                items[previous["key"]]["data"]["deleted"] = 1
+            return self.send_json(dict(ok=True, summaries=pair))
         prefix = Path(data["file"]).name[:3]  # 双语_ / 译文_
         for child in list(items.values()):
             d = child["data"]
