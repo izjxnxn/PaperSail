@@ -31,7 +31,8 @@ from .paper_model import (CHILD_ROLE, HEADERS, PAPER_ROLE, PROGRESS_ROLE, SUMMAR
                           PaperModel, translation_percent)
 from .design import (NAME, CollectionTitle, ItemTree, PaperDelegate, PaperTable, SailMark, SettingsGroup, SettingsPage, Switch,
                      app_icon, apply_theme, button, color, icon, label, panel, search_box)
-from .llm import PROVIDERS, DEEPSEEK_EFFORTS, TRANSLATE_EFFORTS
+from .llm import (PROVIDERS, DEEPSEEK_EFFORTS, KIMI_EFFORTS, TRANSLATE_EFFORTS,
+                  kimi_flash, membership_summary, translation_effort_key)
 from .agent_discovery import spec
 from .agent_ui import AgentPanel, TaskModels, task_choice
 from .markdown import page_count
@@ -41,7 +42,7 @@ from . import resources, engine_updates
 from .store import ACTIVE, Store
 from .summarizer import Summarizer
 from .translation import (GLOSSARY, NO_ENGINE, TOKENS_PER_PAGE, Translator, effort_requires_upgrade, engine_command, selected_pages,
-                          translation_model, translation_display)
+                          translation_model, translation_display, effort_upgrade_message)
 
 
 class Events(QObject):
@@ -61,6 +62,14 @@ def deepseek_choice(*, revision=False):
     for key, name in DEEPSEEK_EFFORTS.items():
         box.addItem(name + (" · " + key if key else "（当前为高）"), key)
     box.setToolTip("关闭思考会使用非思考模式。低、高、最高控制模型的思考强度。推理量计入输出，实际用量随任务变化。")
+    return box
+
+
+def kimi_choice(service):
+    box = ChoiceBox()
+    for key, name in KIMI_EFFORTS[service].items():
+        box.addItem(f"{name} · {key}", key)
+    box.setToolTip("Kimi K3.2 Flash 始终开启思考。翻译默认低，总结默认高，两项独立保存。")
     return box
 
 
@@ -108,15 +117,14 @@ HELP = """
 <li>网络中断、Zotero 暂时关闭都会自动重试；超过重试次数的显示“失败，待重试”，修复后点击“重试失败”从原阶段继续，不会重复上传已完成的步骤。</li>
 <li>关闭主窗口会缩到系统托盘，转换继续；右键托盘图标选择“退出”才会完全退出。重新打开软件时开关默认关闭（设置中可改为“有未完成的转换时自动继续”）。</li>
 </ul>
-<h3>AI 论文总结（给 AI 助手快速检索用）</h3>
+<h3>AI 论文总结</h3>
 <ul>
 <li>在 <b>设置 → 本地 AI Agent</b> 核对 Codex、豆包工作或 DeepSeek Harness 的命令行入口并测试调用。
 分别在 <b>AI 论文总结</b> 和 <b>双语翻译</b> 选择调用方式。Agent 可能联网并消耗账号额度。仅 Codex 接入了看图。</li>
 <li>使用模型服务时，在 <b>设置 → AI 论文总结</b> 选择 API 服务商或本机 Ollama，按需填写 API Key 和模型，点“测试连接”。研究综述和追踪继续使用模型服务。</li>
 <li>模型 API 默认同时阅读 20 篇，可设为 1～200 篇。每篇独立撰写中英文稿。默认向支持视觉的模型发送论文图片，可在设置中关闭。</li>
 <li>勾选已有 Markdown 的论文，点 <b>AI 总结</b>。也可勾选“PDF 转换为 Markdown 后自动生成 AI 总结”。</li>
-<li>筛选“已有 AI 总结”，勾选论文，点 <b>更多操作 → 重新总结已有论文</b>。也可只勾选左侧分类，再选择要更新的论文。
-使用当前模型重读原文。审核通过后，程序备份旧稿并在两份附件核验完成后将旧稿移入回收站。原笔记保留。</li>
+<li>生成完成后自动添加到 Zotero。已有总结附件会跳过。删除总结附件后，点击“立即扫描”更新状态。</li>
 <li>每篇生成中文 <b>SUM_ZH_作者_论文名称.md</b> 与英文 <b>SUM_EN_作者_论文名称.md</b>。两份文件只有论文题名与正文。请先更新至配套的 2.5.0 桥接插件。长文和大量图表可能需要分批读取。</li>
 </ul>
 <h3>保留排版翻译（双语对照 PDF）</h3>
@@ -126,9 +134,9 @@ HELP = """
 <li>BabelDOC 在本机识别版面，提取段落文字交给模型翻译，再将译文排回 PDF。请对照原文复核公式、数字、图表标签和密集排版。</li>
 <li>在 <b>设置 → 双语翻译</b> 中可单独选择翻译用的模型、API 请求并发数、中文字体、
 参考文献是否翻译，以及术语表（每行“英文,中文”）。</li>
-<li>每篇生成后会自动检查：字体缺字、无法识别的字符和疑似没有翻译的页面；有问题时“双语 PDF”一栏显示“需检查”和具体页码。</li>
-<li>扫描件请打开「译审与导出 → 解析原文 → 扫描件识别」，经确认后上传 MinerU。常规双语 PDF 任务仍要求 PDF 有文字层。</li>
-<li>右键论文主行或用文献列表的操作菜单进入「译审与导出」。单段或按页重译走翻译 API。编辑后可离线排版为 HTML、Word、中文或双语 PDF、Markdown、TXT 和 JSON。</li>
+<li>全文翻译完成后，双语 PDF 自动添加到 Zotero。指定页试译只导出到本地。</li>
+<li>扫描件请打开「翻译编辑与导出 → 解析原文 → 扫描件识别」，经确认后上传 MinerU。常规双语 PDF 任务仍要求 PDF 有文字层。</li>
+<li>右键论文主行或用文献列表的操作菜单进入「翻译编辑与导出」。单段或按页重译走翻译 API。编辑后可离线排版为 HTML、Word、中文或双语 PDF、Markdown、TXT 和 JSON。</li>
 </ul>
 <h3>研究综述与新文献追踪</h3>
 <ul>
@@ -480,14 +488,12 @@ class Window(QMainWindow):
                              "开始或暂停勾选论文的 PDF 转 Markdown 任务")
         self.more = button("", "more", role="iconOnly", hint="更多操作，包含重试和停止任务")
         actions = QMenu(self.more)
-        self.resummary_action = actions.addAction(icon("refresh"), "重新总结已有论文…", self.resummarize)
-        actions.addAction(icon("summary"), "审核总结候选…", self.review_candidates)
         actions.addAction(icon("refresh"), "重试失败…", self.retry_selected)
         actions.addAction(icon("stop"), "停止 AI 总结…", self.stop_summaries)
         actions.addAction(icon("stop"), "停止翻译", lambda: self.translator.command("cancel"))
         actions.addSeparator()
         actions.addAction(icon("file"), "打开 Markdown", self.open_markdown)
-        actions.addAction(icon("translate"), "译审与导出 · 打开本地 PDF…", lambda: self.open_studio())
+        actions.addAction(icon("translate"), "翻译编辑与导出 · 打开本地 PDF…", lambda: self.open_studio())
         actions.addAction(icon("export"), "在 Zotero 中显示", self.show_in_zotero)
         self.delete_action = actions.addAction(icon("trash", "#b4453b"), "删除选中项…", self.delete_selected)
         self.more.setMenu(actions)
@@ -944,10 +950,24 @@ class Window(QMainWindow):
         form.addRow("模型", model_row)
         self.summary_effort = deepseek_choice()
         form.addRow("DeepSeek 推理强度", self.summary_effort)
+        self.summary_kimi = {service: kimi_choice(service) for service in KIMI_EFFORTS}
+        for box in self.summary_kimi.values():
+            form.addRow("总结推理强度", box)
+        member_hint = QLabel("请用 Kimi Code 控制台创建的会员密钥。仅供个人交互使用。可手动选择多篇，"
+                             "按下方并行篇数处理。会员不触发后台自动总结，遇到限额不会改用付费接口。")
+        member_hint.setObjectName("muted")
+        member_hint.setWordWrap(True)
+        form.addRow(member_hint)
         def show_efforts():
             api = self.llm_provider.currentData()
             enabled = api=="deepseek" and not self.summary_agent.currentData()
             form.setRowVisible(self.summary_effort, enabled)
+            service = kimi_flash(api, self.llm_model.currentText()) if not self.summary_agent.currentData() else ""
+            for name, box in self.summary_kimi.items():
+                form.setRowVisible(box, service == name)
+            form.setRowVisible(member_hint, service == "kimi_code")
+            form.setRowVisible(self.summary_auto, service != "kimi_code")
+            fetch.setEnabled(api != "kimi_code")
             research = self.research_provider.currentData() or api
             self.research_effort_form.setRowVisible(self.research_effort, research=="deepseek")
         self.summary_concurrency = NumberBox()
@@ -1024,6 +1044,7 @@ class Window(QMainWindow):
             self.summary_vision.setText("此 Agent 暂仅支持文本" if key in ("doubao", "dsh") else
                                         "阅读论文图片，关闭后仅处理文字")
         self.llm_provider.currentIndexChanged.connect(show_efforts)
+        self.llm_model.currentTextChanged.connect(show_efforts)
         self.research_provider.currentIndexChanged.connect(show_efforts)
         self.summary_agent.currentIndexChanged.connect(show_efforts)
         show_efforts()
@@ -1034,7 +1055,7 @@ class Window(QMainWindow):
         self.llm_model.currentTextChanged.connect(update_mode)
         update_mode()
         hint = QLabel("每篇阅读全文，生成两份独立的 Markdown 正文。按问题说明条件、关键数据、对照结果与局限。"
-                      "重新总结后请在更多操作中审核中英文候选。写入两份附件需桥接插件 2.5.0。")
+                      "完成后自动加入 Zotero，已有总结附件会跳过。需要桥接插件 2.5.0。")
         hint.setWordWrap(True)
         hint.setObjectName("muted")
         form.addRow(hint)
@@ -1061,8 +1082,10 @@ class Window(QMainWindow):
         model_row.addWidget(self.translate_model, 1)
         form.addRow("大模型", model_row)
         self.translate_effort = deepseek_choice()
-        self.translate_efforts = {"deepseek": self.translate_effort}
-        form.addRow("翻译推理强度", self.translate_effort)
+        self.translate_efforts = {"deepseek": self.translate_effort,
+                                  **{service: kimi_choice(service) for service in KIMI_EFFORTS}}
+        for box in self.translate_efforts.values():
+            form.addRow("翻译推理强度", box)
         for provider in ("openai", "custom"):
             box = ChoiceBox()
             for value, title in TRANSLATE_EFFORTS[provider].items():
@@ -1070,11 +1093,16 @@ class Window(QMainWindow):
             box.setToolTip("按所选模型支持的 reasoning_effort 选择。服务默认不传参数，显式选项被拒绝时会报错。")
             self.translate_efforts[provider] = box
             form.addRow("翻译推理强度", box)
-        key_hint = QLabel("沿用总结页的 API Key 和接口地址。翻译推理强度单独保存，适用于双语 PDF 和译审 API。"
-                          "可选档位取决于模型，开启思考可能增加用时和费用。双语 PDF 请启用 BabelDocWorker 2.9.2 或更高版本。")
+        key_hint = QLabel("沿用总结页的 API Key 和接口地址。翻译推理强度单独保存，适用于双语 PDF 和翻译编辑 API。"
+                          "Kimi K3.2 Flash 翻译默认低，双语 PDF 需启用 BabelDocWorker 2.10.1 或更高版本。")
         key_hint.setObjectName("muted")
         key_hint.setWordWrap(True)
         form.addRow(key_hint)
+        member_hint = QLabel("Kimi Code 使用会员密钥。手动批量提交后逐篇翻译，下方请求数控制单篇内部并发。"
+                             "会员额度和并发限制由 Kimi 决定，限额后不会改用付费接口。")
+        member_hint.setObjectName("muted")
+        member_hint.setWordWrap(True)
+        form.addRow(member_hint)
         self.translate_qps = NumberBox()
         self.translate_qps.setRange(1, 32)
         self.translate_qps.setSuffix(" 个")
@@ -1089,14 +1117,22 @@ class Window(QMainWindow):
             local = bool(self.translate_agent.currentData())
             form.setRowVisible(self.translate_models, local)
             provider = self.translate_provider.currentData() or self.llm_provider.currentData()
+            model = self.translate_model.currentText().strip() if self.translate_provider.currentData() else ""
+            if not model:
+                model = (self.llm_model.currentText() if provider == self.llm_provider.currentData()
+                         else self.config.data["llm_models"].get(provider, ""))
+            active = translation_effort_key(provider, model)
+            form.setRowVisible(member_hint, not local and active == "kimi_code")
             for key, box in self.translate_efforts.items():
-                form.setRowVisible(box, not local and provider == key)
+                form.setRowVisible(box, not local and active == key)
             self.translate_model.setEnabled(bool(self.translate_provider.currentData()))
             for control in (model_row, key_hint, self.translate_qps):
                 form.setRowVisible(control, not local)
             form.setRowVisible(agent_hint, local)
         self.translate_agent.currentIndexChanged.connect(update_mode)
         self.translate_provider.currentIndexChanged.connect(update_mode)
+        self.translate_model.currentTextChanged.connect(update_mode)
+        self.llm_model.currentTextChanged.connect(update_mode)
         self.llm_provider.currentIndexChanged.connect(update_mode)
         update_mode()
         self.translate_font = ChoiceBox()
@@ -1123,7 +1159,7 @@ class Window(QMainWindow):
         glossary_row.addStretch()
         form.addRow("术语表", glossary_row)
         check = QPushButton("检查翻译引擎")
-        check.setToolTip("检查当前引擎的 PDF 版面模型和中文字体。2.10.0 内置飞桨 PP-DocLayoutV4。")
+        check.setToolTip("检查当前引擎的 PDF 版面模型和中文字体。2.10.1 内置飞桨 PP-DocLayoutV4。")
         check.clicked.connect(self.check_translator)
         self.translate_engine_label = QLabel("找到翻译引擎" if engine_command() else NO_ENGINE)
         self.translate_engine_label.setWordWrap(True)
@@ -1138,7 +1174,7 @@ class Window(QMainWindow):
         form.addRow("翻译引擎", engine_row)
         hint = QLabel("勾选论文后点“双语 PDF”。BabelDOC 在本机识别版面，将段落文字交给所选模型翻译，可能消耗额度。"
                       "结果为 双语_作者_论文名称.pdf，每页左边译文、右边原文。请对照原文核查公式和图表标签。"
-                      "扫描版 PDF 请用「译审与导出 → 解析原文 → 扫描件识别」。")
+                      "扫描版 PDF 请用「翻译编辑与导出 → 解析原文 → 扫描件识别」。")
         hint.setWordWrap(True)
         hint.setObjectName("muted")
         form.addRow(hint)
@@ -1169,7 +1205,7 @@ class Window(QMainWindow):
             return
         answer = QMessageBox.question(self, "启用翻译引擎", "保留排版翻译需要 BabelDocWorker。\n"
             "现在校验并启用随包引擎吗？也可以稍后在「关于与更新」中安装。\n"
-            "引擎 2.10.0 内置飞桨 PP-DocLayoutV4，首次使用仍需准备字体和字符映射。",
+            "引擎 2.10.1 内置飞桨 PP-DocLayoutV4，首次使用仍需准备字体和字符映射。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
         if answer == QMessageBox.StandardButton.Yes:
             self.install_engine()
@@ -1234,6 +1270,14 @@ class Window(QMainWindow):
         self._engine_installer = threading.Thread(target=run, name="translation-engine-installer", daemon=True)
         self._engine_installer.start()
 
+    def _member_batch(self, rows, task):
+        if len(rows) < 2:
+            return rows
+        n, ok = QInputDialog.getInt(self, f"Kimi Code · 批量{task}",
+            f"共选中 {len(rows)} 篇可处理论文。本次按列表顺序处理前几篇？其余论文保留勾选。",
+            len(rows), 1, len(rows))
+        return rows[:n] if ok else []
+
     def generate_translations(self, checked=False, *, preview=None):
         if preview is None and not self.checked_rows() and self.selected_collections():
             self._request_review("translation")
@@ -1258,11 +1302,16 @@ class Window(QMainWindow):
             QMessageBox.warning(self, "生成双语 PDF", NO_ENGINE)
             return
         if effort_requires_upgrade(engine_command(), self.config.data):
-            QMessageBox.warning(self, "生成双语 PDF", "所选推理强度需要 BabelDocWorker 2.9.2 或更高版本。请在设置 → 关于与更新中升级引擎。")
+            QMessageBox.warning(self, "生成双语 PDF", effort_upgrade_message(self.config.data))
             return
         if not preview and 0 < self.engine.bridge_info.get("protocol", 0) < BRIDGE_TRANSLATION_PROTOCOL:
             self.offer_plugin_update(self.engine.bridge_info.get("version") or "旧", "把双语 PDF 加入论文条目", "2.3",
                                      PLUGIN_FOR_TRANSLATION)
+        member = not self.translate_agent.currentData() and kimi_flash(provider, model) == "kimi_code"
+        if member:
+            rows = self._member_batch(rows, "翻译")
+            if not rows:
+                return
         pages = 0
         for row in rows:
             path = file_url_to_path(row.get("pdf_href", ""))
@@ -1288,6 +1337,7 @@ class Window(QMainWindow):
             f"将用 {translation_display(self.config.data)} 把 {len(rows)} 篇论文（约 {pages} 页）翻译为保留排版的双语对照 PDF"
             + action + "\n" + names + (" 等" if len(rows) > 6 else "") + "\n\n"
             + (self._agent_notice("translate", include_name=False) if self.translate_agent.currentData() else
+               f"使用会员额度，逐篇翻译，每篇最多并发 {self.translate_qps.value()} 个请求。仅发送段落文字。" if member else
                f"粗略估计每页约 {TOKENS_PER_PAGE} tokens，共约 {pages * TOKENS_PER_PAGE / 10000:.1f} 万 tokens，费用按服务商计费；"
                "版面识别和排版在本机完成，只有段落文字发给大模型。") + "确定开始吗？")
         if answer == QMessageBox.StandardButton.Yes:
@@ -1296,28 +1346,6 @@ class Window(QMainWindow):
             else:
                 self.translator.command("enqueue", [(r["key"], r["title"]) for r in rows],
                                         sources={r["key"]: r["pdf_key"] for r in rows})
-
-    def show_quality(self, key):
-        meta = self.store.translation_meta(key)
-        info = meta.get("quality", {})
-        if not info:
-            QMessageBox.information(self, "翻译质量检查", "没有新版质量报告，请使用随包引擎生成译文。")
-            return
-        lines = [f"来源附件  {meta.get('source_key', '')}", *info["summary"], "", *meta.get("warnings", [])]
-        if meta.get("preview"):
-            lines += ["", "原文页码  " + meta.get("page_range", ""), "试译文件  " + meta["preview"]]
-        box = QMessageBox(self)
-        box.setWindowTitle("翻译质量检查")
-        box.setTextFormat(Qt.TextFormat.PlainText)
-        box.setText("\n".join(lines[:14]))
-        box.setDetailedText("\n".join(lines + ["", *info.get("details", [])]))
-        button = None
-        if meta.get("preview") and Path(meta["preview"]).is_file():
-            button = box.addButton("打开试译 PDF", QMessageBox.ButtonRole.ActionRole)
-            box.addButton(QMessageBox.StandardButton.Close)
-        box.exec()
-        if button and box.clickedButton() == button:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(meta["preview"]))
 
     def _stash_llm(self):
         provider = self._llm_current
@@ -1392,35 +1420,17 @@ class Window(QMainWindow):
         images += "全文分段或图表分批会增加调用。"
         if self.llm_provider.currentData()=="deepseek":
             images += "推理强度为"+self.summary_effort.currentText()+"。"
+        elif service := kimi_flash(self.llm_provider.currentData(), self.llm_model.currentText()):
+            images += "总结推理强度为" + self.summary_kimi[service].currentText() + "。"
+            if service == "kimi_code":
+                return f"最多同时阅读 {self.summary_concurrency.value()} 篇。{images}使用 Kimi Code 会员额度。"
         return f"最多同时阅读 {self.summary_concurrency.value()} 篇。{images}费用按服务商计费。"
-
-    def review_candidates(self):
-        from .candidate_ui import Candidates
-        jobs = [j for j in self.store.summaries().values() if j["stage"] == "review"]
-        if jobs:
-            dialog = Candidates(self, jobs, self.summarizer)
-            dialog.exec()
-            dialog.deleteLater()
-        else:
-            QMessageBox.information(self, "审核总结", "暂无待审核的总结。")
-
-    def resummarize(self):
-        rows = self.checked_rows()
-        if not rows and self.selected_collections():
-            self._request_review("refresh")
-            return
-        if not rows:
-            QMessageBox.information(self, "重新总结", "请勾选已有总结的论文，或在左侧选择要检查的分类。")
-            return
-        if self.save_settings():
-            candidates = missing_items("refresh", rows, watching=self._watching, has_token=False)
-            self._confirm_review("refresh", "右侧勾选的论文", len(rows), candidates)
 
     def generate_summaries(self):
         if not self.checked_rows() and self.selected_collections():
             self._request_review("summary")
             return
-        busy = ("排队中", "等待中", "等待重试", "待更新插件", "添加到 Zotero", "待审核")
+        busy = ("排队中", "等待中", "等待重试", "待更新插件", "添加到 Zotero")
         rows = [r for r in self.checked_rows()
                 if r["markdowns"] and not r.get("standalone") and not r.get("summaries") and r.get("summary_status") not in busy
                 and "summaries" not in r.get("failed_tasks", {})]
@@ -1434,6 +1444,10 @@ class Window(QMainWindow):
             self.settings_message.setText("请先在“AI 论文总结”中填写大模型 API Key 并测试连接。")
             return
         name = self.agent_panel.profile(key, "summary").display if key else f"{PROVIDERS[provider][0]} · {self.llm_model.currentText()}"
+        if not key and kimi_flash(provider, self.llm_model.currentText()) == "kimi_code":
+            rows = self._member_batch(rows, "总结")
+            if not rows:
+                return
         answer = QMessageBox.question(self, "生成 AI 总结",
             f"将用 {name} 阅读 {len(rows)} 篇全文，每篇生成中文和英文各一份 Markdown 总结。\n\n"
             + (self._agent_notice("summary", include_name=False) if key else self._summary_notice()) + "确定开始吗？")
@@ -1545,6 +1559,9 @@ class Window(QMainWindow):
         for task in ("summary","research"):
             control = getattr(self,task+"_effort")
             control.setCurrentIndex(max(0,control.findData(d[task+"_deepseek_effort"])))
+        for service, box in self.summary_kimi.items():
+            value = d[f"summary_{service}_effort"]
+            box.setCurrentIndex(box.findData(value if value in KIMI_EFFORTS[service] else "high"))
         self.part_tokens.setValue(d["summary_part_tokens"])
         self.summary_concurrency.setValue(summary_limit(d.get("summary_concurrency")))
         self.budget.setValue(d["summary_budget"])
@@ -1639,6 +1656,7 @@ class Window(QMainWindow):
             self.config.data.update({
                 "llm_provider": self.llm_provider.currentData(), "summary_depth": "bilingual",
                 "summary_deepseek_effort": self.summary_effort.currentData(),
+                **{f"summary_{key}_effort": box.currentData() for key, box in self.summary_kimi.items()},
                 "research_deepseek_effort": self.research_effort.currentData(),
                 "summary_part_tokens": self.part_tokens.value(),
                 "summary_budget": self.budget.value(), "summary_max_output": self.max_output.value(),
@@ -1915,15 +1933,14 @@ class Window(QMainWindow):
             return
         if not missing:
             text = f"已检查 {total} 项，均有{OUTPUT[kind]}。" if total else "所选范围内没有适用的条目。"
-            if kind == "refresh":
-                text = "所选范围内没有已有总结的论文。新论文请使用“AI 总结”。"
             QMessageBox.information(self, "扫描完成", text)
             return
         settings = self.config.data
         problem = ""
+        member = False
         if kind == "markdown":
             detail = "是否立即将原文 PDF 上传至 MinerU 并转换为 Markdown？将使用 MinerU 额度。"
-            if settings["summary_auto"]:
+            if settings["summary_auto"] and not membership_summary(settings):
                 detail += " 已开启自动总结，转换后将向配置的模型发送正文。" + self._summary_notice()
         else:
             if kind == "translation":
@@ -1936,34 +1953,30 @@ class Window(QMainWindow):
                 elif not engine_command():
                     problem = "请先在设置中安装 BabelDocWorker 翻译引擎。"
                 elif effort_requires_upgrade(engine_command(), settings):
-                    problem = "所选推理强度需要 BabelDocWorker 2.9.2 或更高版本。请在设置 → 关于与更新中升级引擎。"
+                    problem = effort_upgrade_message(settings)
                 elif self.engine.bridge_info.get("protocol", 0) < BRIDGE_TRANSLATION_PROTOCOL:
                     problem = "请先在设置中更新 Zotero 桥接插件。"
             else:
                 provider = settings["llm_provider"]
                 model = settings["llm_models"].get(provider, "")
                 detail = "是否发送全文并为每篇论文添加中文、英文各一份 Markdown 总结附件？"
-                if kind == "refresh":
-                    detail = ("根据全文生成中英文两份候选，在更多操作中审核后才替换选中论文的 SUM 附件。"
-                              "旧附件移入回收站，原笔记不变。模型调用可能产生费用。")
                 if not self.engine.bridge_info.get("summary_pair"):
                     problem = "需在设置中安装或更新 Zotero 桥接插件至 2.5.0 或更高版本。"
             notice = self._agent_notice("translate" if kind == "translation" else "summary")
+            member = not notice and kimi_flash(provider, model) == "kimi_code"
             model_label = translation_display(settings) if kind == "translation" else f"{PROVIDERS[provider][0]} · {model}"
             detail += notice or (f" 使用 {model_label}。" +
-                                 (self._summary_notice() if kind in ("summary", "refresh") else "费用按服务商计费。"))
+                                 (self._summary_notice() if kind == "summary" else
+                                  "逐篇翻译，使用会员额度。" if member else "费用按服务商计费。"))
             if not notice and provider != "ollama" and not self.config.llm_keys.get(provider):
                 problem = f"请先在设置中填写 {PROVIDERS[provider][0]} 的 API Key。"
         if not self.engine.bridge_info:
             problem = "请先在设置中连接 Zotero 桥接插件。"
-        dialog = ReviewDialog(self, kind, scope, total, missing, detail, problem)
+        dialog = ReviewDialog(self, kind, scope, total, missing, detail, problem, member=member)
         try:
             if not dialog.exec() or problem or self._force_quit:
                 return
-            if kind == "refresh":
-                if dialog.direct:
-                    self.summarizer.command("resummarize", dialog.direct)
-            elif kind == "markdown":
+            if kind == "markdown":
                 if dialog.direct:
                     self.engine.command("start_review", ([r["key"] for r in dialog.direct], False))
             else:
@@ -1997,7 +2010,7 @@ class Window(QMainWindow):
         names = "\n".join(f"· {r['title'][:60]}  {r['pdf_name']}" for r in papers[:8])
         if len(papers) > 8:
             names += f"\n…… 等共 {len(papers)} 篇，可展开详细信息核对全部文件。"
-        if self.summary_auto.isChecked():
+        if self.summary_auto.isChecked() and not self.summary_auto.isHidden():
             names += "\n自动总结已开启，将向配置的模型发送正文。" + self._summary_notice()
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
@@ -2060,7 +2073,8 @@ class Window(QMainWindow):
         if pending and not self.smoke:
             uploads = sum(r.get("conversion_stage") not in ACTIVE or r.get("conversion_stage") == "queued" for r in pending)
             names = "\n".join("• " + (r["pdf_name"] or r["title"]) for r in pending[:10])
-            auto = ("新转换完成后将自动总结。" + self._summary_notice()) if self.summary_auto.isChecked() else ""
+            auto = ("新转换完成后将自动总结。" + self._summary_notice()) if (
+                self.summary_auto.isChecked() and not self.summary_auto.isHidden()) else ""
             answer = QMessageBox.question(self, "开始转换",
                 f"待提交 {uploads} 篇，继续原阶段 {len(pending)-uploads} 篇。上传会使用 MinerU 额度。{auto}\n"
                 f"{names}\n确定开始吗？")
@@ -2149,7 +2163,7 @@ class Window(QMainWindow):
                 path=Path(name)
             Studio(self.config,path,self).exec()
         except Exception as error:
-            QMessageBox.warning(self,"译审与导出",str(error))
+            QMessageBox.warning(self,"翻译编辑与导出",str(error))
 
     def item_menu(self, position):
         item = self.table.indexAt(position).siblingAtColumn(0)
@@ -2174,11 +2188,10 @@ class Window(QMainWindow):
             menu.addAction("打开 Markdown", self.open_markdown)
             paper, _ = self._current()
             if paper and paper.get("pdf_key"):
-                menu.addAction("译审与导出…",lambda: self.open_studio(paper))
+                menu.addAction("翻译编辑与导出…",lambda: self.open_studio(paper))
             if paper and not paper.get("standalone") and not self._preview_token:
                 if paper.get("pdf_key") and not paper.get("translations"):
                     menu.addAction("指定页翻译并导出…", lambda: self.generate_translations(preview=paper))
-                menu.addAction("查看翻译质量报告…", lambda: self.show_quality(paper["key"]))
             menu.addAction("在 Zotero 中显示", self.show_in_zotero)
         menu.exec(self.table.viewport().mapToGlobal(position))
 
@@ -2612,8 +2625,6 @@ class Window(QMainWindow):
             actions.append("打开“开始转换”开关时转换")
         if paper["markdowns"] and not paper.get("standalone") and not paper.get("summaries"):
             actions.append("点“AI 总结”生成中英文两份 Markdown")
-        elif paper["markdowns"] and not paper.get("standalone") and paper.get("summaries"):
-            actions.append("在“更多操作”中选择“重新总结已有论文”，审核中英文候选后替换")
         if paper.get("original_pdf") and not paper.get("translations"):
             actions.append("点“双语 PDF”生成双语 PDF")
         return actions
@@ -2718,7 +2729,6 @@ class Window(QMainWindow):
         self.scan_button.setEnabled(self._review is None)
         ready = self._review is None and (not self._preview_token or bool(self.selected_collections()))
         self.summary_btn.setEnabled(ready)
-        self.resummary_action.setEnabled(ready)
         self.translate_btn.setEnabled(ready)
         self.switch.setEnabled(self._watching or not self._preview_token)
         self.delete_action.setEnabled(not self._preview_token)
@@ -2730,7 +2740,7 @@ class Window(QMainWindow):
         hidden = 0 if self._rows is self.paper_model.rows else sum(
             1 for row in self._rows if row["selected"] and self._checkable(row)) - count
         self.selected_label.setText(f"已勾选 {count} 篇" + (f" · 已隐藏 {hidden}" if hidden else ""))
-        self.selected_label.setToolTip("双语 PDF、AI 总结和重新总结优先处理可见勾选项，未勾选论文时扫描左侧勾选分类。")
+        self.selected_label.setToolTip("双语 PDF 和 AI 总结优先处理可见勾选项，未勾选论文时扫描左侧勾选分类。")
 
     # ------------------------------------------------------------------ engine events
     def handle_event(self, kind, data):

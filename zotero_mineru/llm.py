@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -24,7 +25,9 @@ PROVIDERS = {
     "openai": ("OpenAI（ChatGPT）", "openai", "https://api.openai.com/v1", ["gpt-5.6", "gpt-5.6-terra", "gpt-5.6-luna"]),
     "gemini": ("Google Gemini", "openai", "https://generativelanguage.googleapis.com/v1beta/openai",
                ["gemini-2.5-flash", "gemini-2.5-pro"]),
-    "moonshot": ("Kimi（月之暗面）", "openai", "https://api.moonshot.cn/v1", ["kimi-k2-turbo-preview", "kimi-latest"]),
+    "moonshot": ("Kimi 开放平台（按量付费）", "openai", "https://api.moonshot.cn/v1",
+                 ["kimi-k3.2-flash", "kimi-k2-turbo-preview", "kimi-latest"]),
+    "kimi_code": ("Kimi Code（会员套餐）", "openai", "https://api.kimi.com/coding/v1", ["k3.2-flash"]),
     "zhipu": ("智谱 GLM", "openai", "https://open.bigmodel.cn/api/paas/v4", ["glm-4.6", "glm-4.5-air", "glm-4.5v"]),
     "siliconflow": ("硅基流动 SiliconFlow", "openai", "https://api.siliconflow.cn/v1",
                     ["deepseek-ai/DeepSeek-V3.2", "Qwen/Qwen3-235B-A22B-Instruct-2507"]),
@@ -74,29 +77,58 @@ def _context_room(message: str) -> int | None:
 DEEPSEEK_EFFORTS = {"": "服务默认", "none": "关闭思考", "low": "低", "high": "高", "max": "最高"}
 CHAT_EFFORTS = {"": "服务默认", "none": "关闭思考", "minimal": "最低", "low": "低",
                 "medium": "中", "high": "高", "xhigh": "特高", "max": "最高"}
-TRANSLATE_EFFORTS = {"deepseek": DEEPSEEK_EFFORTS, "openai": CHAT_EFFORTS, "custom": CHAT_EFFORTS}
+KIMI_EFFORTS = {
+    "moonshot": {k: CHAT_EFFORTS[k] for k in ("low", "medium", "high", "xhigh", "max")},
+    "kimi_code": {k: CHAT_EFFORTS[k] for k in ("low", "high", "max")},
+}
+TRANSLATE_EFFORTS = {"deepseek": DEEPSEEK_EFFORTS, "openai": CHAT_EFFORTS, "custom": CHAT_EFFORTS,
+                     **KIMI_EFFORTS}
 
 
-def translation_effort(settings, provider):
-    if provider not in TRANSLATE_EFFORTS:
+def kimi_flash(provider, model):
+    """Return the matching K3.2 Flash service, or an empty string for other models."""
+    name = (model or "").strip().lower()
+    for service in KIMI_EFFORTS:
+        if provider in (service, "custom") and (name == PROVIDERS[service][3][0] or (not name and provider == service)):
+            return service
+    return ""
+
+
+def membership_summary(settings):
+    provider = settings.get("llm_provider")
+    return not settings.get("summary_agent") and kimi_flash(
+        provider, settings.get("llm_models", {}).get(provider)) == "kimi_code"
+
+
+def translation_effort_key(provider, model):
+    if service := kimi_flash(provider, model):
+        return service
+    return provider if provider not in KIMI_EFFORTS and provider in TRANSLATE_EFFORTS else ""
+
+
+def translation_effort(settings, provider, model=""):
+    key = translation_effort_key(provider, model)
+    if not key:
         return ""
-    value = settings.get(f"translate_{provider}_effort", "none" if provider == "deepseek" else "")
-    if value not in TRANSLATE_EFFORTS[provider]:
+    default = "low" if key in KIMI_EFFORTS else ("none" if key == "deepseek" else "")
+    value = settings.get(f"translate_{key}_effort", default)
+    if value not in TRANSLATE_EFFORTS[key]:
         raise ServiceError("翻译推理强度无效，请重新选择。")
     return value
 
 
 def translation_client(settings, provider, key, model, base, *, timeout=600):
-    effort = translation_effort(settings, provider)
-    client = LLMClient(provider, key, model, base, timeout=timeout,
-                       deepseek_effort=effort if provider == "deepseek" else "")
-    if provider in ("openai", "custom"):
-        client.reasoning_effort = effort
-    return client
+    effort = translation_effort(settings, provider, model)
+    return LLMClient(provider, key, model, base, timeout=timeout,
+                     deepseek_effort=effort if provider == "deepseek" else "",
+                     reasoning_effort=effort if provider != "deepseek" else "")
 
 
 def effort_args(settings, provider, task="summary"):
-    """Keep other providers and the original service default free of DeepSeek fields."""
+    """Resolve task-specific parameters without borrowing the translation choice."""
+    service = kimi_flash(provider, settings.get("llm_models", {}).get(provider))
+    if task == "summary" and service:
+        return {"reasoning_effort": settings.get(f"summary_{service}_effort", "high")}
     if provider != "deepseek":
         return {}
     value = settings.get(task + "_deepseek_effort", "")
@@ -108,18 +140,33 @@ def effort_args(settings, provider, task="summary"):
 class LLMClient:
     require_images = False
     def __init__(self, provider: str, api_key: str, model: str, base: str = "", *, timeout: int = 600,
-                 deepseek_effort: str = ""):
+                 deepseek_effort: str = "", reasoning_effort: str | None = None):
         if provider not in PROVIDERS:
             raise ServiceError("未知的大模型服务商。")
         label, self.protocol, default_base, models = PROVIDERS[provider]
         self.provider, self.label = provider, label
         self.deepseek_effort = deepseek_effort if provider == "deepseek" else ""
-        self.reasoning_effort = ""
+        self.reasoning_effort = reasoning_effort or ""
         if self.deepseek_effort not in DEEPSEEK_EFFORTS:
             raise ServiceError("DeepSeek 推理强度无效，请重新选择。")
         self.key = (api_key or "").strip()
         self.model = (model or "").strip() or (models[0] if models else "")
+        self.kimi_flash = kimi_flash(provider, self.model)
+        if self.kimi_flash and reasoning_effort is not None and reasoning_effort not in KIMI_EFFORTS[self.kimi_flash]:
+            raise ServiceError("请为 Kimi K3.2 Flash 选择有效的推理强度。")
+        if self.kimi_flash:
+            self.model = PROVIDERS[self.kimi_flash][3][0]
         self.base = (base or default_base).strip().rstrip("/")
+        if provider in KIMI_EFFORTS or self.kimi_flash:
+            host = urlsplit(self.base).hostname
+            if (provider == "kimi_code" or self.kimi_flash == "kimi_code") and host in ("api.moonshot.cn", "api.moonshot.ai"):
+                raise ServiceError("Kimi Code 会员密钥不能用于开放平台地址，请核对服务商和接口地址。")
+            if (provider == "moonshot" or self.kimi_flash == "moonshot") and host in ("api.kimi.com", "api.kimi.ai"):
+                raise ServiceError("Kimi 开放平台与会员套餐的密钥不同，请选择 Kimi Code 并填写对应密钥。")
+            if provider == "kimi_code" and not self.kimi_flash:
+                raise ServiceError("请在 Kimi Code 会员入口选择 k3.2-flash，错误的模型 ID 可能被路由到其他模型。")
+            if provider == "moonshot" and self.model.lower() == "k3.2-flash":
+                raise ServiceError("Kimi 开放平台的模型 ID 为 kimi-k3.2-flash。")
         self.timeout = timeout
         # Parameters this model rejected; learned from 400 responses and not sent again.
         self.dropped: set[str] = set()
@@ -151,6 +198,9 @@ class LLMClient:
         if self.protocol == "anthropic":
             return {"x-api-key": self.key, "anthropic-version": "2023-06-01", "content-type": "application/json"}
         headers = {"Content-Type": "application/json"}
+        if self.kimi_flash == "kimi_code":
+            from . import __version__
+            headers["User-Agent"] = f"PaperSail/{__version__}"
         if self.key:
             headers["Authorization"] = "Bearer " + self.key
         return headers
@@ -182,6 +232,12 @@ class LLMClient:
         detail = (error.get("message") if isinstance(error, dict) else error) \
             or (data.get("message") if isinstance(data, dict) else "") or response.text[:300]
         detail = safe_message(str(detail), self.key)
+        if self.kimi_flash == "kimi_code" and response.status_code in (401, 403, 429):
+            hint = {401: "请核对 Kimi Code 控制台创建的会员密钥",
+                    403: "请核对会员模型权限和客户端使用权限",
+                    429: "请检查会员剩余额度、频率和并发限制"}[response.status_code]
+            raise ServiceError(f"Kimi Code 返回 HTTP {response.status_code}，{hint}。{detail}",
+                               auth=response.status_code in (401, 403), code="kimi_code_limit")
         if response.status_code in (401, 403):
             raise ServiceError(f"大模型 API Key 被拒绝（HTTP {response.status_code}）：{detail}", auth=True)
         if response.status_code == 402:
@@ -300,8 +356,11 @@ class LLMClient:
             if continuations >= 4:
                 raise ServiceError(f"大模型输出多次被截断（单次输出上限约 {max_tokens} tokens）。可换用输出上限更大的模型。")
             continuations += 1
-            messages = [{"role": "user", "content": self._user_content(user, images)}, {"role": "assistant", "content": output},
-                        {"role": "user", "content": CONTINUE}]
+            if self.kimi_flash:
+                messages.append({"role": "user", "content": CONTINUE})
+            else:
+                messages = [{"role": "user", "content": self._user_content(user, images)}, {"role": "assistant", "content": output},
+                            {"role": "user", "content": CONTINUE}]
         output = REASONING.sub("", output).strip()
         if not output:
             raise ServiceError("大模型返回了空内容。", retryable=True)
@@ -310,7 +369,7 @@ class LLMClient:
     def _openai(self, system, messages, max_tokens, temperature):
         body = {"model": self.model, "messages": [{"role": "system", "content": system}, *messages], "stream": False}
         # OpenAI reasoning models (gpt-5.x, o-series) only accept max_completion_tokens and the default temperature.
-        reasoning = self.provider == "openai" and re.match(r"(gpt-5|o\d)", self.model)
+        reasoning = self.kimi_flash or (self.provider == "openai" and re.match(r"(gpt-5|o\d)", self.model))
         if reasoning or "max_tokens" in self.dropped:
             body["max_completion_tokens"] = max_tokens
         else:
@@ -343,10 +402,14 @@ class LLMClient:
                 self.cached_tokens = getattr(self, "cached_tokens", 0) + hit
             else:
                 self.cache_unknown = True
-        if self.provider == "deepseek" and isinstance(details.get("reasoning_tokens"), int):
+        if (self.provider == "deepseek" or self.kimi_flash) and isinstance(details.get("reasoning_tokens"), int):
             self.reasoning_tokens = getattr(self, "reasoning_tokens", 0) + details["reasoning_tokens"]
-        return content, choice.get("finish_reason") in LENGTH_REASONS, \
-            {"input": usage.get("prompt_tokens") or 0, "output": usage.get("completion_tokens") or 0}
+        truncated = choice.get("finish_reason") in LENGTH_REASONS
+        if self.kimi_flash and truncated and REASONING.sub("", content).strip():
+            # K3 requires the complete assistant turn when continuing, including reasoning_content.
+            # Keep it in this chat's history only. An empty answer is retried with a larger budget.
+            messages.append(choice["message"])
+        return content, truncated, {"input": usage.get("prompt_tokens") or 0, "output": usage.get("completion_tokens") or 0}
 
     def _anthropic(self, system, messages, max_tokens, temperature):
         body = {"model": self.model, "max_tokens": max_tokens, "system": system, "messages": messages}

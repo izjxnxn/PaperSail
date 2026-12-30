@@ -20,7 +20,7 @@ from pathlib import Path
 from .clients import (BILINGUAL_PREFIX, MONO_PREFIX, ServiceError, ZoteroClient, is_bilingual_attachment,
                       is_markdown_attachment, is_translated_pdf, safe_message)
 from .config import BRIDGE_TRANSLATION_PROTOCOL
-from .llm import PROVIDERS, TRANSLATE_EFFORTS, translation_effort
+from .llm import PROVIDERS, TRANSLATE_EFFORTS, kimi_flash, translation_effort, translation_effort_key
 from .agent_discovery import spec
 from .agent_translation import local_worker, cache_model, preserve_figure_labels
 from .markdown import fallback_base, page_count, publish_file, valid_filename, fingerprint
@@ -72,10 +72,10 @@ def translation_destination(settings):
     if agent:
         return agent.destination
     destination = list(translation_model(settings))
-    provider = destination[0]
-    effort = translation_effort(settings, provider)
+    provider, model, _ = destination
+    effort = translation_effort(settings, provider, model)
     # Keep pre-upgrade jobs valid only when their effective choice is unchanged.
-    if effort != translation_effort({}, provider):
+    if kimi_flash(provider, model) or effort != translation_effort({}, provider, model):
         destination.append(effort)
     return destination
 
@@ -86,22 +86,31 @@ def translation_display(settings, *, api_only=False):
         return agent.display
     provider, model, _ = translation_model(settings)
     label = f"{PROVIDERS[provider][0]} · {model}"
-    if provider in TRANSLATE_EFFORTS:
-        effort = translation_effort(settings, provider)
-        label += " · " + TRANSLATE_EFFORTS[provider][effort]
+    if key := translation_effort_key(provider, model):
+        effort = translation_effort(settings, provider, model)
+        label += " · " + TRANSLATE_EFFORTS[key][effort]
         if effort:
             label += f" ({effort})"
     return label
 
 
+def effort_upgrade_message(settings):
+    provider, model, _ = translation_model(settings)
+    minimum = "2.10.1" if kimi_flash(provider, model) else "2.9.2"
+    return f"所选模型和推理强度需要 BabelDocWorker {minimum} 或更高版本。请在设置 → 关于与更新中升级引擎。"
+
+
 def effort_requires_upgrade(command, settings):
-    """Managed workers up to 2.9.1 would silently ignore a changed effort."""
+    """Reject managed workers that cannot send the selected model parameters."""
     if not command or settings.get("translate_agent") or Path(command[0]) != installed_worker():
         return False
     from .updates import newer
-    provider = translation_model(settings)[0]
-    return (translation_effort(settings, provider) != translation_effort({}, provider)
-            and newer("2.9.2", Path(command[0]).parent.parent.name))
+    provider, model, _ = translation_model(settings)
+    version = Path(command[0]).parent.parent.name
+    if kimi_flash(provider, model):
+        return newer("2.10.1", version)
+    return (translation_effort(settings, provider, model) != translation_effort({}, provider, model)
+            and newer("2.9.2", version))
 
 
 def selected_pages(value: str, total: int) -> list[int]:
@@ -285,6 +294,9 @@ class Translator(threading.Thread):
                                               or current["stage"], error=message,
                                               attempts=attempt)
             self.log(f"保留排版翻译失败：{job['title']}：{message}")
+            if getattr(error, "code", "") == "kimi_code_limit":
+                count = self.store.pause_member_queue("translations", job["meta"]["destination"])
+                self.log(f"Kimi Code 已暂停 {count} 篇待翻译论文。检查会员权限和额度后可勾选并点击“重试失败”。")
         finally:
             self.emit("translations", None)
 
@@ -355,7 +367,7 @@ class Translator(threading.Thread):
         if not command:
             raise ServiceError(NO_ENGINE)
         if effort_requires_upgrade(command, self.settings):
-            raise ServiceError("当前引擎不支持所选推理强度。请在设置 → 关于与更新中升级至 BabelDocWorker 2.9.2 或更高版本。")
+            raise ServiceError(effort_upgrade_message(self.settings))
         item = self.zotero.item(key)
         children = self._children(key)
         if any(is_bilingual_attachment(c["data"]) for c in children):
@@ -396,8 +408,8 @@ class Translator(threading.Thread):
                    "keep_references": self.settings.get("translate_keep_refs", False),
                    "auto_terms": self.settings.get("translate_auto_terms", True),
                    "glossary": str(self.glossary) if self.glossary.is_file() else "", "page_count": pages}
-        if not agent and provider in TRANSLATE_EFFORTS:
-            request[f"translate_{provider}_effort"] = translation_effort(self.settings, provider)
+        if not agent and (effort_key := translation_effort_key(provider, model)):
+            request[f"translate_{effort_key}_effort"] = translation_effort(self.settings, provider, model)
         self._progress(key, f"启动翻译引擎（{translation_display(self.settings)}，{pages or '?'} 页）…")
         def run(token):
             (folder / "job.json").write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -434,20 +446,19 @@ class Translator(threading.Thread):
             return  # stopped while the engine was working
         line, warnings = outcome(result)
         dual, mono = Path(result["dual"]), Path(result["mono"]) if result.get("mono") else None
-        if not result.get("quality") and agent:
+        if agent and not (result.get("labels_restored") or result.get("quality")):
             restored = preserve_figure_labels(dual)
             if restored:
                 self.log(f"已从原文恢复 {restored} 个插图中缺失的旋转标签。")
         if numbers:
             if result.get("pages") != len(numbers):
                 raise ServiceError("试译页数与所选页数不同，未导出。")
-            if removed_links and result.get("quality"):
-                result["quality"]["summary"].append(f"选页时已移除 {removed_links} 个链接（如跳向选区外的引用）。")
+            if removed_links:
+                self.log(f"选页时已移除 {removed_links} 个链接（如跳向选区外的引用）。")
             output = Path(self.settings["output_root"])
             output.mkdir(parents=True, exist_ok=True)
             target = publish_file(output, pdf_filename(base_name, f"试译_{numbers[0]}起共{len(numbers)}页_"), key, source=dual)
-            meta = dict(job["meta"], preview=str(target), source_pages=numbers, source_key=source_key,
-                        quality=result.get("quality", {}), warnings=warnings)
+            meta = dict(job["meta"], preview=str(target), source_pages=numbers, source_key=source_key)
             self.store.update_translation(key, stage="done", file="", meta=meta,
                                           progress=f"指定页试译已导出至 {target}，可继续翻译全文。")
             self.log(f"试译完成：{target}")
@@ -464,14 +475,14 @@ class Translator(threading.Thread):
             shutil.rmtree(folder, ignore_errors=True)
         meta = {"source": str(source), "source_key": source_key, "source_sha": source_sha,
                 "mode": self.settings["storage_mode"], "base_name": base_name,
-                "model": result.get("model", ""), "warnings": warnings, "quality": result.get("quality", {}),
+                "model": result.get("model", ""),
                 **{name: result.get(name) for name in ("pages", "usage", "paragraphs", "seconds", "untranslated_pages",
                                                        "missing_glyphs", "broken_chars", "preserved_reference_pages")}}
         self.store.update_translation(key, stage="attach", resume_stage="attach", file=str(dual),
                                       mono=str(mono or ""), meta=meta, attempts=0, error="", next_try=0,
-                                      progress="已生成（" + line + "）" + ("；需检查：" + "；".join(warnings) if warnings else ""))
+                                      progress="已生成（" + line + "），正在添加到 Zotero")
         self.log(f"双语 PDF 已生成：{job['title']}（{result.get('model', '')}，{line}）"
-                 + ("。请检查：" + "；".join(warnings) if warnings else ""))
+                 + ("。引擎提示：" + "；".join(warnings) if warnings else ""))
 
     def _run_engine(self, key: str, command: list[str], folder: Path, secret: str) -> dict:
         environment = dict(os.environ, ZMT_LLM_KEY=secret, PYTHONIOENCODING="utf-8")
@@ -504,7 +515,8 @@ class Translator(threading.Thread):
         if self.cancelled.is_set() or self.stopping.is_set():
             raise ServiceError("已停止翻译。")
         if error:
-            raise ServiceError(error.get("message") or "翻译引擎出错。", retryable=bool(error.get("retryable")))
+            raise ServiceError(error.get("message") or "翻译引擎出错。", retryable=bool(error.get("retryable")),
+                               code=error.get("code", ""))
         if not result or not Path(result.get("dual", "")).is_file():
             raise ServiceError(f"翻译引擎异常退出（代码 {code}），详见 {folder / 'engine.log'}。", retryable=True)
         return result
@@ -542,12 +554,10 @@ class Translator(threading.Thread):
         final, result = attached[0]
         if not link:
             shutil.rmtree(self.work_dir / key, ignore_errors=True)
-        warnings = job["meta"].get("warnings", [])
         if result.get("skipped"):
             progress = "条目已有双语 PDF，未重复添加"
         else:
-            progress = "已添加到 Zotero：" + Path(result.get("path") or final).name \
-                + ("；需检查：" + "；".join(warnings) if warnings else "")
+            progress = "已添加到 Zotero：" + Path(result.get("path") or final).name
         self.store.update_translation(key, stage="done", result_key=result.get("key", ""), file=str(result.get("path") or final),
                                       progress=progress, error="")
         if any(is_markdown_attachment(c["data"]) for c in self._children(key)):

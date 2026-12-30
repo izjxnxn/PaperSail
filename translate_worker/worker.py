@@ -36,7 +36,7 @@ else:
 sys.modules["pymupdf.layout"] = None
 
 PROMPT_VERSION = "zmt-292"
-WORKER_VERSION = "2.10.0"
+WORKER_VERSION = "2.10.1"
 STAGES = {  # BabelDOC stage names → what the user sees
     "Parse PDF and Create Intermediate Representation": "解析 PDF", "DetectScannedFile": "检查是否扫描版",
     "Parse Page Layout": "识别版面", "Parse Paragraphs": "识别段落", "Parse Formulas and Styles": "识别公式与样式",
@@ -109,7 +109,7 @@ def make_translator(job: dict, key: str):
         def __init__(self):
             super().__init__(job["lang_in"], job["lang_out"], ignore_cache=False)
             self.add_cache_impact_parameters("model", f"{job['provider']}|{job['model']}")
-            self.add_cache_impact_parameters("effort", translation_effort(job, job["provider"]))
+            self.add_cache_impact_parameters("effort", translation_effort(job, job["provider"], job["model"]))
             self.review = SegmentReview(job.get("divisions", []))
             if job.get("glossary") and Path(job["glossary"]).is_file():
                 from zotero_mineru.markdown import fingerprint
@@ -119,6 +119,7 @@ def make_translator(job: dict, key: str):
             self.lock = threading.Lock()
             self.usage = {"calls": 0, "input": 0, "output": 0, "failed": 0}
             self.last_error = ""
+            self.blocked = None
             self.display = self.client().display
 
         def get_formular_placeholder(self, placeholder_id):
@@ -140,6 +141,8 @@ def make_translator(job: dict, key: str):
             return self.local.client
 
         def _chat(self, prompt: str) -> str:
+            if self.blocked:
+                raise self.blocked
             try:
                 text, used = self.client().chat(system_prompt(job["lang_out"], job.get("keep_references", False)),
                                                 prompt, max_tokens=8192, temperature=0)
@@ -147,6 +150,8 @@ def make_translator(job: dict, key: str):
                 with self.lock:
                     self.usage["failed"] += 1
                     self.last_error = str(error)
+                    if getattr(error, "code", "") == "kimi_code_limit":
+                        self.blocked = error
                 raise
             with self.lock:
                 self.usage["calls"] += 1
@@ -420,7 +425,7 @@ def translate(job: dict, key: str) -> None:
     high_level.init()
     import pymupdf
     from translate_worker.segments import divisions
-    from translate_worker.quality import restore_links, inspect_layout, citation_commas
+    from translate_worker.quality import restore_links, citation_commas
     from zotero_mineru.figure_labels import preserve_figure_labels
     with pymupdf.open(job["input"]) as src:
         job["divisions"] = divisions(src, job.get("source_pages"))
@@ -475,6 +480,8 @@ def translate(job: dict, key: str) -> None:
         nonlocal result
         last = 0.0
         async for event in high_level.async_translate(config):
+            if translator.blocked:
+                raise translator.blocked
             kind = event["type"]
             if kind in ("progress_start", "progress_update", "progress_end"):
                 now = time.monotonic()
@@ -503,20 +510,13 @@ def translate(job: dict, key: str) -> None:
         shutil.move(str(result.mono_pdf_path), mono_path)
         fix_text_layer(mono_path)
         mono = str(mono_path)
-    emit("progress", percent=99, stage="恢复链接和图签，检查译文")
-    labels = preserve_figure_labels(final, Path(mono) if mono else None)
-    commas = citation_commas(final, True)
+    emit("progress", percent=99, stage="恢复链接和图签，保存 PDF")
+    preserve_figure_labels(final, Path(mono) if mono else None)
+    citation_commas(final, True)
     if mono:
         citation_commas(mono, False)
-    links = restore_links(job["input"], final)
+    restore_links(job["input"], final)
     numbers = job.get("source_pages") or list(range(1, pages+1))
-    translator.review.finish()
-    quality = inspect_layout(job["input"], final, layout, translator.review.audit, numbers, links, labels)
-    quality["details"].extend(translator.review.notes)
-    if commas:
-        quality["summary"].insert(2, f"清理引文附带的多余逗号 {commas} 处。")
-    if translator.review.term_hits:
-        quality["summary"].insert(3, f"按自定义术语表精确匹配 {translator.review.term_hits} 个表格文字项。")
     report = inspect(final, glyph_fonts(job["lang_out"]))
     if selected:
         translated = set(map(int, selected.split(",")))
@@ -525,7 +525,7 @@ def translate(job: dict, key: str) -> None:
     if job.get("source_pages"):
         report["untranslated_pages"] = [numbers[i-1] for i in report["untranslated_pages"]]
     emit("done", dual=str(final), mono=mono, seconds=round(time.time() - started), model=translator.display,
-         quality=quality,
+         labels_restored=True,
          layout=dict(layout.counts), layout_model=MODEL,
          usage=translator.usage, paragraphs={"total": stats.total, "ok": stats.ok, "fallback": stats.fallback},
          glossary_error=glossary_error, last_error=translator.last_error[:200], text_fixed=text_fixed, **report)
@@ -567,7 +567,7 @@ def main() -> int:
         if isinstance(error, SystemExit) and not str(error).strip("0"):
             message = "翻译引擎提前退出，请检查引擎包和字体资源。"
         emit("error", message=safe_message(message, os.environ.get("ZMT_LLM_KEY", "")),
-             retryable=getattr(error, "retryable", False))
+             retryable=getattr(error, "retryable", False), code=getattr(error, "code", ""))
         return 1
 
 

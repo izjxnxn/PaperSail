@@ -17,11 +17,11 @@ from .config import app_home
 REPOSITORY = "izjxnxn/PaperSail"
 LEGACY_VERSION = "2.8.4"
 LEGACY_SHA256 = "a6b3d9bbe50772e4b18530c6b9e190a5761df875748a45f251dbdaef959ffa63"
-WORKER_VERSION = "2.10.0"
+WORKER_VERSION = "2.10.1"
 BABEL_VERSION = "0.8.2"
 WORKER_ARCHIVE = f"BabelDocWorker-{WORKER_VERSION}-Windows-x64.zip"
-WORKER_SHA256 = "fd85fc1e09425a3030f3f5b8a328e7047acf02b2b3f16056b0e8c570f43bc1ae"
-WORKER_RELEASE = "v4.0.0"  # The bundled engine and the release containing it have independent versions.
+WORKER_SHA256 = "9f573f129ad13ffbad760b5520af0966506ad6585f25a538b207ee19694dea6c"
+WORKER_RELEASE = "v4.0.1"  # The bundled engine and the release containing it have independent versions.
 RELEASE_URL = f"https://github.com/{REPOSITORY}/releases/tag/{WORKER_RELEASE}"
 WORKER_URL = f"https://github.com/{REPOSITORY}/releases/download/{WORKER_RELEASE}/{WORKER_ARCHIVE}"
 MAX_DOWNLOAD = 512 * 1024 * 1024

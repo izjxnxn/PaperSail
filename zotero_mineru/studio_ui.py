@@ -60,7 +60,7 @@ from .translation import GLOSSARY, translation_display
 
 
 def warn(parent, message):
-    QMessageBox.warning(parent, "译审与导出", str(message))
+    QMessageBox.warning(parent, "翻译编辑与导出", str(message))
 
 
 def btn(text, action, primary=False):
@@ -199,7 +199,7 @@ class Studio(QDialog):
         self.task = None
         self.current = None
         self.shown = None
-        self.setWindowTitle("译审与导出  ·  " + self.path.name)
+        self.setWindowTitle("翻译编辑与导出  ·  " + self.path.name)
         self.resize(1260, 805)
         with pdf.open(path) as d:
             if d.needs_pass or not len(d):

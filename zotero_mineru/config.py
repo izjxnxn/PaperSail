@@ -78,6 +78,8 @@ DEFAULTS = {
     # AI 论文总结：服务商、各服务商的接口地址与模型（API Key 另行加密保存）。
     "llm_provider": "deepseek", "llm_bases": {}, "llm_models": {},
     "summary_deepseek_effort": "high", "revision_deepseek_effort": "high", "research_deepseek_effort": "",
+    "summary_moonshot_effort": "high", "translate_moonshot_effort": "low",
+    "summary_kimi_code_effort": "high", "translate_kimi_code_effort": "low",
     "summary_aliases": "",
     "summary_agent": "", "translate_agent": "", "agent_paths": {}, "agent_models": {}, "agent_efforts": {},
     "summary_language": "zh", "summary_auto": False, "summary_note": False,

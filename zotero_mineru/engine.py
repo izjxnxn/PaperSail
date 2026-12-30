@@ -41,8 +41,6 @@ def translation_label(job: dict) -> str:
 def summary_label(job: dict) -> str:
     """The AI 总结 column for an unfinished card; the window turns the paper being read into a progress bar."""
     progress = job["progress"] or ""
-    if job["stage"] == "review":
-        return "待审核"
     if job["stage"] == "failed":
         return "失败，待重试"
     if job["stage"] == "attach":
@@ -368,6 +366,10 @@ class Engine(threading.Thread):
                 if job:
                     self.store.refresh(paper)
                 card = previous.get(key)
+                if card and card["stage"] == "review" and self.settings.get("summary_workflow") == "bilingual":
+                    if self.store.archive_old_review(key, fetched):
+                        self.log(f"已保留旧版本地草稿，按 Zotero 附件更新总结状态 · {paper['title']}")
+                        card = self.store.statuses("summaries", [key]).get(key)
                 if card and card["stage"] == "done" and card["result_key"] and card["updated"] < fetched:
                     attached = {c["key"] for c in paper.get("summaries", [])}
                     if card["result_key"] not in attached:
@@ -503,6 +505,8 @@ class Engine(threading.Thread):
                 self._local_result(row, jobs.get(paper["key"]))
             row["md_display"] = "、".join(m["filename"] or m["title"] for m in paper["markdowns"]) or paper["md_name"]
             summary = summaries.get(paper["key"])
+            if summary and summary["stage"] == "review" and self.settings.get("summary_workflow") == "bilingual":
+                summary = None  # Preview is read-only. A full scan archives the obsolete local draft.
             row["summary_stage"] = (summary or {}).get("stage", "")
             row["summary_refresh"] = bool(summary and summary.get("refresh_key"))
             recent = self._attached_since_scan(summary, (summary or {}).get("summary_path"), fetched)
@@ -516,9 +520,7 @@ class Engine(threading.Thread):
                                    (("jobs", jobs.get(paper["key"])), ("summaries", summary),
                                     ("translations", translations.get(paper["key"]))) if j and j["stage"] == "failed"}
             row["conversion_stage"] = jobs.get(paper["key"], {}).get("stage", "")
-            if summary and summary.get("refresh_key") and summary["stage"] in ("queued", "review", "attach", "export"):
-                row.update(summary_status=summary_label(summary), summary_detail="重新总结 · " + (summary["error"] or summary["progress"]))
-            elif row["summaries"]:
+            if row["summaries"]:
                 row.update(summary_status="已有总结", summary_detail="、".join(s["filename"] for s in row["summaries"]))
             elif summary and summary["stage"] in ("done", "removed"):
                 row.update(summary_status="未总结", summary_detail="上次生成的总结卡片已被删除，可重新生成")
@@ -532,10 +534,8 @@ class Engine(threading.Thread):
             row["translations"] = paper.get("translations") or self._attached_since_scan(
                 translation, (translation or {}).get("file"), fetched)
             if row["translations"]:
-                warnings = (translation or {}).get("warnings") or []
-                row.update(translation_status="已有双语" + ("（需检查）" if warnings else ""),
-                           translation_detail="、".join(t["filename"] for t in row["translations"])
-                           + ("；需检查：" + "；".join(warnings) if warnings else ""))
+                row.update(translation_status="已有双语",
+                           translation_detail="、".join(t["filename"] for t in row["translations"]))
             elif translation and translation["stage"] != "done":
                 row.update(translation_status=translation_label(translation),
                            translation_detail=translation["error"] or translation["progress"])
@@ -1112,7 +1112,8 @@ class Engine(threading.Thread):
             self.manual.discard(key)
             self.log("转换完成：" + job["title"] + " → " + final.name)
             approval = self.summary_after.pop(key, None)
-            if (approval or self.settings.get("summary_auto")) and key != job["pdf_key"]:
+            from .llm import membership_summary
+            if (approval or (self.settings.get("summary_auto") and not membership_summary(self.settings))) and key != job["pdf_key"]:
                 from .summarizer import request_meta
                 if self.store.enqueue_summary(key, job["title"], again=True,
                                               meta=approval or request_meta(self.settings, auto=True)):

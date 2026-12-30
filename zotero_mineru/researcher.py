@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .clients import SKIP_TYPES, ServiceError, ZoteroClient, file_url_to_path, is_markdown_attachment, \
     is_summary_attachment, safe_message
-from .llm import PROVIDERS, LLMClient, effort_args
+from .llm import PROVIDERS, LLMClient, effort_args, kimi_flash
 from .markdown import fingerprint as file_digest, valid_filename, write_text
 from .research import (PROMPT_VERSION, SYSTEM, card_body, child_block, estimate_tokens, paper_block,
                        paper_label, render_map, render_markdown, review)
@@ -152,6 +152,8 @@ class Researcher(threading.Thread):
         s = self.settings
         if self.cancelled.is_set() or not s.get("research_enabled") or not s.get("research_roots") or self.running:
             return
+        if kimi_flash(*research_model(s)[:2]) == "kimi_code":
+            return  # The subscription is for personal, interactive use only.
         now = time.time()
         due = lambda kind, days: (now - float(self.store.get_value(f"{kind}_last", "0") or 0) >= days * DAY  # noqa: E731
                                   and now >= float(self.store.get_value(f"{kind}_retry", "0") or 0))

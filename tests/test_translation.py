@@ -334,6 +334,31 @@ class TranslatorFlowTests(unittest.TestCase):
         self.assertEqual(row["translation_status"], "已有双语")
         self.assertEqual(row["translations"][0]["filename"], "双语_Liu 等_Phase-field fracture.pdf")
 
+    def test_kimi_membership_job_has_independent_effort_and_key(self):
+        translator = self.translator(llm_provider="moonshot", translate_provider="kimi_code",
+                                     translate_kimi_code_effort="max", summary_kimi_code_effort="low")
+        translator.keys.update(moonshot="test-open", kimi_code="test-member")
+        with mock.patch("zotero_mineru.translation.shutil.rmtree"):
+            translator.handle("enqueue", [("PAPER001", "Phase-field fracture")])
+            translator.process_one()
+        seen = json.loads((self.root / "work/translations/PAPER001/out/seen.json").read_text(encoding="utf8"))
+        self.assertEqual(seen["key"], "test-member")
+        self.assertEqual(seen["job"]["model"], "k3.2-flash")
+        self.assertEqual(seen["job"]["translate_kimi_code_effort"], "max")
+        self.assertNotIn("translate_moonshot_effort", seen["job"])
+
+    def test_kimi_pauses_only_matching_queued_tasks_on_limit(self):
+        from zotero_mineru.clients import ServiceError
+        worker = self.translator(llm_provider="kimi_code")
+        worker.handle("enqueue", [("PAPER001", "first"), ("PAPER002", "next")])
+        self.h.store.enqueue_translation("PAPER003", "other", meta={"destination":["moonshot"]})
+        with mock.patch.object(worker, "advance", side_effect=ServiceError("HTTP 429", code="kimi_code_limit")):
+            worker.process_one()
+        jobs = self.h.store.translations()
+        for key in ("PAPER001", "PAPER002"):
+            self.assertEqual((jobs[key]["stage"], jobs[key]["resume_stage"]), ("failed", "queued"))
+        self.assertEqual(jobs["PAPER003"]["stage"], "queued")
+
     def test_engine_gets_the_key_by_environment_and_the_settings_in_the_job(self):
         translator = self.translator(translate_keep_refs=True, translate_font="sans-serif",
                                      translate_deepseek_effort="high")
@@ -380,7 +405,7 @@ class TranslatorFlowTests(unittest.TestCase):
         self.assertIn("异常退出（代码 3）", job["error"])
         self.assertGreater(job["next_try"], time.time())
 
-    def test_warnings_are_kept_for_the_paper_list(self):
+    def test_translation_goes_directly_to_zotero_with_diagnostics_only_in_log(self):
         translator = self.translator()
         with mock.patch.dict(os.environ, {"FAKE_ENGINE_MODE": "warn"}):
             translator.handle("enqueue", [("PAPER001", "Phase-field fracture")])
@@ -388,8 +413,11 @@ class TranslatorFlowTests(unittest.TestCase):
             translator.process_one()
         job = self.job()
         self.assertEqual(job["stage"], "done")
-        self.assertEqual(job["meta"]["warnings"], ["第 2 页疑似没有翻译"])
-        self.assertIn("需检查", job["progress"])
+        self.assertTrue(job["result_key"])
+        self.assertNotIn("需检查", job["progress"])
+        self.assertTrue(any("第 2 页疑似没有翻译" in str(d) for k,d in self.events if k == "log"))
+        self.h.engine.handle("scan", None)
+        self.assertEqual(self.h.rows()["PAPER001"]["translation_status"], "已有双语")
 
     def test_stop_kills_the_running_engine_and_clears_the_queue(self):
         translator = self.translator()

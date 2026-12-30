@@ -5,7 +5,6 @@ import unittest
 from unittest import mock
 
 from test_core import Harness
-from zotero_mineru.candidate_ui import compare
 from zotero_mineru.clients import ServiceError
 from zotero_mineru.config import Config, DEFAULTS
 from zotero_mineru.paper_summary import HEADINGS, parse_pair
@@ -111,25 +110,86 @@ class WorkerTests(unittest.TestCase):
         self.do()
         self.assertEqual(len(self.client.prompts),1)
 
-    def test_link_output_and_two_attachment_review(self):
+    def test_link_output_keeps_both_existing_attachments_without_rereading(self):
         self.worker.settings["storage_mode"]="link"
         job=self.do()
         self.assertEqual(job["stage"], "done", job["error"])
         files=list((self.root/"output").glob("*"))
         self.assertEqual(len(files),2)
-        row = dict(key="PARENT01",title="Glass",markdowns=[dict(key="MARK0001")],summaries=[
-            dict(key=k,filename=v["data"]["filename"],path=str(next(p for p in files if p.name==v["data"]["filename"])))
-            for k,v in self.h.state["items"].items() if k.startswith("PA0")])
-        job=self.do("resummarize",[row])
-        self.assertEqual(job["stage"],"review",job["error"])
-        before,after,_=compare(job)
-        self.assertEqual(before.count("## "),12)
-        self.assertEqual(after.count("## "),12)
-        job=self.do("approve_summary",("PARENT01",job["created"],job["meta"]["candidate_sha256"]))
+        job=self.do()
         self.assertEqual(job["stage"],"done",job["error"])
         self.assertTrue(all(p.exists() for p in files))
-        self.assertEqual(len(list((self.root/"output").glob("*"))),4)
+        self.assertEqual(len(list((self.root/"output").glob("*"))),2)
+        self.assertEqual(len(self.client.prompts),1)
+
+    def test_scan_archives_unattached_old_review_and_allows_direct_pair(self):
+        h = self.h
+        h.engine.settings.update(self.worker.settings)
+        draft = self.worker.work_dir / "PARENT01/review/old/SUM_example.md"
+        draft.parent.mkdir(parents=True)
+        draft.write_text("old text", "utf8")
+        h.store.enqueue_summary("PARENT01", "Glass")
+        h.store.update_summary("PARENT01", stage="review", resume_stage="attach", file=str(draft),
+                               meta={"workflow":"detailed", "requires_review":True})
+        self.assertFalse(h.store.archive_old_review("PARENT01", 0))
+        for _ in range(2):
+            h.engine.handle("scan", None)
+            row = h.rows()["PARENT01"]
+            self.assertEqual(row["summary_status"], "未总结")
+            self.assertFalse(row["summaries"])
+        self.assertFalse(self.client.prompts)
+        self.assertEqual(h.store.db.execute("SELECT count(*) FROM summary_archive").fetchone()[0],1)
+        job = self.do()
+        self.assertEqual(job["stage"], "done", job["error"])
+        self.assertNotIn("requires_review", job["meta"])
+        self.assertEqual(draft.read_text("utf8"), "old text")
+        h.engine.handle("scan", None)
+        self.assertEqual(len(h.rows()["PARENT01"]["summaries"]), 2)
+        self.assertEqual(h.rows()["PARENT01"]["summary_status"], "已有总结")
+
+    def test_scan_retires_old_refresh_and_preserves_real_zotero_pair(self):
+        h = self.h
+        h.engine.settings.update(self.worker.settings)
+        job = self.do()
+        h.store.enqueue_summary("PARENT01", "Glass", again=True, meta={"refresh":{"key":job["result_key"]}})
+        h.store.update_summary("PARENT01", stage="review")
+        h.engine.handle("scan", None)
+        self.assertEqual(h.rows()["PARENT01"]["summary_status"], "已有总结")
+        self.assertEqual(h.store.summaries()["PARENT01"]["stage"], "done")
+        self.assertEqual(len(self.client.prompts),1)
+
+    def test_manual_membership_batch_and_no_unsolicited_auto_summary(self):
+        import test_core
+        h = self.h
+        self.worker.settings.update(llm_provider="kimi_code", summary_auto=True, summary_concurrency=2)
+        self.worker.keys["kimi_code"] = "test"
+        h.engine.settings.update(self.worker.settings)
+        h.paper("PARENT02", "Beam")
+        h.pdf("SOURCE02", "PARENT02", "beam.pdf")
+        body = "The study compares beam deflections under different boundary conditions.\n"*60
+        with mock.patch.object(test_core, "archive_bytes", return_value=test_core.archive_bytes(body)):
+            h.engine.handle("start_review", (["PARENT02"], False))
+            h.drain()
+        self.assertNotIn("PARENT02", h.store.summaries())
+        self.worker.handle("enqueue", [("PARENT01", "Glass"), ("PARENT02", "Beam")])
+        for _ in range(8):
+            if not self.worker.process_one():
+                break
+        jobs = h.store.summaries()
+        self.assertEqual([j["stage"] for j in jobs.values()], ["done", "done"], [j["error"] for j in jobs.values()])
         self.assertEqual(len(self.client.prompts),2)
+
+    def test_membership_limit_pauses_pending_summary_without_calling_paid_api(self):
+        h = self.h
+        self.worker.settings.update(llm_provider="kimi_code")
+        self.worker.keys.update(kimi_code="test",moonshot="other")
+        self.worker.handle("enqueue", [("PARENT01", "Glass"), ("PARENT02", "Beam")])
+        with mock.patch.object(self.client, "chat", side_effect=ServiceError("HTTP 429", code="kimi_code_limit")) as api:
+            self.worker.process_one()
+            self.assertFalse(self.worker.process_one())
+            self.assertEqual(api.call_count, 1)
+        self.assertEqual(h.store.summaries()["PARENT02"]["stage"], "failed")
+        self.assertFalse(h.state["attach_requests"])
 
     def test_bad_output_and_old_plugin_never_write(self):
         self.client.reply = answer()+"\ngenerated_by: Example"

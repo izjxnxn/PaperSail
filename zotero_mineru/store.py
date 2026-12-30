@@ -55,6 +55,8 @@ class Store:
                 -- A re-read is a separate candidate. The last published row stays usable until verified.
                 CREATE TABLE IF NOT EXISTS summary_previous AS SELECT * FROM summaries WHERE 0;
                 CREATE UNIQUE INDEX IF NOT EXISTS previous_paper ON summary_previous(key);
+                -- Old local drafts are historical data, never pending Zotero writes.
+                CREATE TABLE IF NOT EXISTS summary_archive AS SELECT * FROM summaries WHERE 0;
                 -- Bilingual PDFs (translation left, original right): queued (engine runs) -> attach -> done.
                 CREATE TABLE IF NOT EXISTS translations (
                     key TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '',
@@ -317,12 +319,17 @@ class Store:
                                    "UNION ALL SELECT * FROM summary_previous").fetchall()
         return self._summary_rows(rows)
 
-    def discard_review(self, key, created):
+    def archive_old_review(self, key, before):
+        """Only retire the old task if it has not changed since this scan started."""
         with self.lock, self.db:
-            if self.db.execute("DELETE FROM summaries WHERE key=? AND created=? AND stage='review'",
-                               (key, created)).rowcount:
-                self.db.execute("INSERT INTO summaries SELECT * FROM summary_previous WHERE key=?", (key,))
-                self.db.execute("DELETE FROM summary_previous WHERE key=?", (key,))
+            archived = self.db.execute("INSERT INTO summary_archive SELECT * FROM summaries "
+                                       "WHERE key=? AND stage='review' AND updated<?", (key, before))
+            if not archived.rowcount:
+                return False
+            self.db.execute("DELETE FROM summaries WHERE key=?", (key,))
+            self.db.execute("INSERT INTO summaries SELECT * FROM summary_previous WHERE key=?", (key,))
+            self.db.execute("DELETE FROM summary_previous WHERE key=?", (key,))
+            return True
 
     def summaries(self) -> dict[str, dict]:
         with self.lock:
@@ -358,6 +365,18 @@ class Store:
         with self.lock, self.db:
             self.db.execute("DELETE FROM summaries WHERE key=?", (key,))
             self.db.execute("DELETE FROM summary_previous WHERE key=?", (key,))
+
+    def pause_member_queue(self, table, destination, *, active=()):
+        """Keep unstarted work for explicit retry with the original source and task metadata."""
+        if table not in ("summaries", "translations"):
+            raise ValueError(table)
+        skip = " AND key NOT IN (" + ",".join("?" for _ in active) + ")" if active else ""
+        with self.lock, self.db:
+            return self.db.execute(
+                f"UPDATE {table} SET stage='failed',resume_stage='queued',error=?,updated=? "
+                "WHERE stage='queued' AND json_extract(meta,'$.destination')=json(?)" + skip,
+                ("Kimi Code 会员任务已暂停。请检查权限和额度后勾选并点击“重试失败”。",
+                 time.time(), json.dumps(destination, ensure_ascii=False), *active)).rowcount
 
     def queued_summaries(self):
         with self.lock:

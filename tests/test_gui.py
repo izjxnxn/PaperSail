@@ -762,6 +762,59 @@ class CheckboxTests(unittest.TestCase):
         w.summary_agent.setCurrentIndex(w.summary_agent.findData("codex"))
         self.assertTrue(w.summary_effort.isHidden())
 
+    def test_kimi_separate_keys_efforts_and_batch_size(self):
+        w = self.window
+        w.summary_concurrency.setValue(7)
+        w.translate_qps.setValue(3)
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("moonshot"))
+        w.llm_model.setCurrentText("kimi-k3.2-flash")
+        w.llm_key.setText("test-open")
+        s, t = w.summary_kimi["moonshot"], w.translate_efforts["moonshot"]
+        self.assertFalse(s.isHidden() or t.isHidden())
+        self.assertEqual((s.currentData(), t.currentData()), ("high", "low"))
+        s.setCurrentIndex(s.findData("xhigh"))
+        t.setCurrentIndex(t.findData("medium"))
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("kimi_code"))
+        self.assertTrue(s.isHidden() and t.isHidden())
+        self.assertEqual(w.llm_key.text(), "")
+        w.llm_key.setText("test-member")
+        a, b = w.summary_kimi["kimi_code"], w.translate_efforts["kimi_code"]
+        self.assertFalse(a.isHidden() or b.isHidden())
+        self.assertEqual([a.itemData(i) for i in range(a.count())], ["low", "high", "max"])
+        self.assertEqual((a.currentData(), b.currentData()), ("high", "low"))
+        self.assertTrue(w.summary_auto.isHidden())
+        a.setCurrentIndex(a.findData("low"))
+        b.setCurrentIndex(b.findData("max"))
+        self.assertTrue(w.save_settings())
+        saved = Config(w.config.home)
+        self.assertEqual(saved.llm_keys["moonshot"], "test-open")
+        self.assertEqual(saved.llm_keys["kimi_code"], "test-member")
+        self.assertEqual([saved.data[k] for k in ("summary_moonshot_effort", "translate_moonshot_effort",
+                         "summary_kimi_code_effort", "translate_kimi_code_effort", "summary_concurrency",
+                         "translate_qps")], ["xhigh", "medium", "low", "max", 7, 3])
+        with mock.patch("zotero_mineru.gui.QInputDialog.getInt", return_value=(2, True)):
+            self.assertEqual(w._member_batch([1, 2, 3], "总结"), [1, 2])
+        w.translate_provider.setCurrentIndex(w.translate_provider.findData("moonshot"))
+        self.assertFalse(t.isHidden() or a.isHidden())
+        self.assertTrue(b.isHidden())
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("moonshot"))
+        self.assertEqual(w.llm_key.text(), "test-open")
+        w.llm_model.setCurrentText("kimi-latest")
+        self.assertTrue(s.isHidden())
+        w.translate_model.setCurrentText("kimi-k3.2-flash")
+        self.assertFalse(t.isHidden())
+        w.translate_agent.setCurrentIndex(w.translate_agent.findData("codex"))
+        self.assertTrue(t.isHidden())
+
+    def test_kimi_collection_batch_limits_summary_and_translation(self):
+        from zotero_mineru.review import ReviewDialog, Missing
+        rows = [dict(key=str(i), title=str(i), creator="", date="", collections="") for i in (3, 1, 2)]
+        for task in ("summary", "translation"):
+            dialog = ReviewDialog(self.window, task, "test", 3, [Missing(row) for row in rows], "", "", member=True)
+            dialog.batch.setValue(2)
+            self.assertEqual([row["key"] for row in dialog.direct], ["1", "2"])
+            dialog.deleteLater()
+
     def test_translation_effort_follows_effective_provider_and_is_independent(self):
         w = self.window
         w.llm_provider.setCurrentIndex(w.llm_provider.findData("deepseek"))
@@ -794,34 +847,14 @@ class CheckboxTests(unittest.TestCase):
             w.after_trash({"paper": "PARENT01", "kinds": ["summary"], "removed_summaries": ["EN01"]})
             ask.assert_not_called()
 
-    def test_refresh_dialog_selects_only_checked_existing_and_uses_bilingual(self):
+    def test_summary_and_translation_have_no_post_review_actions(self):
         w = self.window
         self.assertFalse(hasattr(w, "summary_workflow"))
-        self.assertNotIn("自定义研究要求", w._summary_notice())
-        w.llm_key.setText("sk-test-key-123456")
+        self.assertFalse(hasattr(w, "resummary_action"))
+        self.assertFalse(hasattr(w, "review_candidates"))
+        self.assertFalse(hasattr(w, "show_quality"))
         self.assertTrue(w.save_settings())
         self.assertEqual(w.config.data["summary_workflow"], "bilingual")
-        w.engine.bridge_info = {"summary_refresh":True, "summary_pair":True, "protocol":5}
-        def row(n, cards=1):
-            r = dict(key=f"PAPER00{n}", title=f"Paper {n}", creator="", date="", collections="",
-                     selected=True, markdowns=[{"key":f"MARK000{n}"}],
-                     summaries=[{"key":f"CARD000{n}"}]*cards, pdf_key="", translations=[{}])
-            self.assertTrue(w._checkable(r))
-            return r
-        rows = [row(1),row(2),row(3,2),row(4,0)]
-        def confirm(dialog):
-            self.assertEqual(dialog.windowTitle(),"扫描结果 · 重新总结")
-            self.assertEqual(len(dialog.direct),2)
-            table = dialog.findChild(QTreeWidget)
-            self.assertEqual(table.topLevelItemCount(),3)
-            table.topLevelItem(1).setCheckState(0, Qt.CheckState.Unchecked)
-            self.assertEqual(len(dialog.direct),1)
-            return 1
-        with mock.patch.object(w, "smoke", False), mock.patch.object(w, "checked_rows", return_value=rows), \
-                mock.patch.object(ReviewDialog, "exec", confirm), mock.patch.object(w.summarizer,"command") as send:
-            self.assertFalse(hasattr(w, "resummary_btn"))
-            w.resummary_action.trigger()
-            send.assert_any_call("resummarize",[rows[0]])
 
     def test_review_confirm_converts_only_missing_and_chains_on_explicit_consent(self):
         w = self.window
@@ -1259,8 +1292,8 @@ class CheckboxTests(unittest.TestCase):
         table = self.window.table
         model = table.model()
         done = model.index(self.row("DONEMD01"), 0)
-        self.assertTrue(done.flags() & Qt.ItemFlag.ItemIsUserCheckable, "already summarized papers can be refreshed")
-        self.assertIn("重新总结", done.data(Qt.ItemDataRole.ToolTipRole))
+        self.assertFalse(done.flags() & Qt.ItemFlag.ItemIsUserCheckable, "all outputs are already attached")
+        self.assertNotIn("重新总结", done.data(Qt.ItemDataRole.ToolTipRole) or "")
         self.assertEqual(self.window._rows[self.row("DONEMD01")]["translation_status"], "已有双语")
         untranslated = model.index(self.row("NOTRANS1"), 0)
         self.assertTrue(untranslated.flags() & Qt.ItemFlag.ItemIsUserCheckable, "can still be ticked for a bilingual PDF")

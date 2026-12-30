@@ -12,7 +12,7 @@ import sys
 def main():
     parser = argparse.ArgumentParser(description="文舟 PaperSail · Zotero PDF 转 Markdown 工具")
     parser.add_argument("--data-dir", type=Path, help="独立配置目录（测试用，扩展进程需设置同一环境变量）")
-    parser.add_argument("--studio", type=Path, help="直接译审指定 PDF，不启动自动任务")
+    parser.add_argument("--studio", type=Path, help="直接翻译编辑指定 PDF，不启动自动任务")
     parser.add_argument("--smoke-test", type=Path, help="保存界面截图后自动退出，不启动云端解析")
     parser.add_argument("--test-port", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--prepare-upgrade", action="store_true", help="仅在隔离副本中校验旧数据，不启动任务")
@@ -181,9 +181,9 @@ def main():
                 studio.exec()
             return 0
         except Exception as error:
-            logging.exception("无法打开译审项目")
+            logging.exception("无法打开翻译编辑项目")
             if not args.smoke_test:
-                QMessageBox.warning(None, "译审与导出", str(error))
+                QMessageBox.warning(None, "翻译编辑与导出", str(error))
             return 1
         finally:
             lock.unlock()
