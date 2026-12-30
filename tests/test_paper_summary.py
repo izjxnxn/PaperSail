@@ -7,7 +7,7 @@ from unittest import mock
 from test_core import Harness
 from zotero_mineru.clients import ServiceError
 from zotero_mineru.config import Config, DEFAULTS
-from zotero_mineru.paper_summary import HEADINGS, parse_pair
+from zotero_mineru.paper_summary import GUIDE, HEADINGS, NOTES, parse_pair
 from zotero_mineru.summary import summarize
 from zotero_mineru.summarizer import Summarizer
 
@@ -46,12 +46,26 @@ class PaperTests(unittest.TestCase):
             with self.assertRaises(ServiceError):
                 parse_pair(invalid)
 
+    def test_retrieval_guide_is_a_soft_target_in_one_call(self):
+        model = Fake()
+        model.reply = answer().replace("试样在 60 MPa 起裂。", "同一工况。" * 1100 + "保留末尾反例。", 1)
+        card, usage = summarize(model, {}, "Paper on crack growth. " * 150,
+                                workflow="bilingual", depth="bilingual")
+        self.assertEqual(usage["calls"], 1)
+        prompt = model.prompts[0].split("\n论文材料\n")[0]
+        self.assertTrue(prompt.startswith(GUIDE))
+        for term in ("首段", "原文专名和缩写", "关键假设", "关键公式", "反例", "篇幅仅供参考"):
+            self.assertIn(term, prompt)
+        self.assertEqual(card["articles"], parse_pair(model.reply))
+
     def test_long_input_keeps_last_section_without_indexing(self):
         model = Fake()
         text = ("Long paper with many paragraphs and some formulae.\n\n" * 900) + "LAST_SECTION"
         card, usage = summarize(model, {}, text, budget=4000, part_tokens=4000,
                                 workflow="bilingual", depth="bilingual")
         self.assertGreater(usage["calls"], 1)
+        self.assertTrue(all(p.startswith(NOTES) for p in model.prompts[:-1]))
+        self.assertTrue(model.prompts[-1].startswith(GUIDE))
         self.assertIn("LAST_SECTION", model.prompts[-1])
         self.assertNotIn("evidence_ids", model.prompts[-1])
         self.assertEqual(set(card), {"articles"})

@@ -41,7 +41,7 @@ def build_worker():
                "--specpath", str(work), "--paths", str(ROOT), "--icon", str(ROOT / "resources" / "app.ico"),
                "--additional-hooks-dir", str(ROOT / "translate_worker" / "pyinstaller_hooks"),
                "--hidden-import", "tiktoken_ext.openai_public", "--hidden-import", "zotero_mineru.llm"]
-    for package in ("babeldoc", "freetype", "hyperscan", "tiktoken_ext"):
+    for package in ("babeldoc", "freetype", "hyperscan", "tiktoken_ext", "ijson", "zstandard"):
         command += ["--collect-all", package]
     for unused in ("tkinter", "matplotlib", "IPython", "pytest", "pymupdf.layout", "pymupdf4llm"):
         command += ["--exclude-module", unused]

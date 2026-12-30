@@ -11,7 +11,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import QDateTime, QTimeZone, QObject, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFormLayout,
@@ -27,6 +27,7 @@ from .update_ui import UpdateBox
 from .clients import ServiceError, ZoteroClient, file_url_to_path
 from .config import BRIDGE_TRANSLATION_PROTOCOL, MAX_SUMMARY_CONCURRENCY, Config, mineru_limit, summary_limit
 from .engine import Engine
+from . import offpeak
 from .paper_model import (CHILD_ROLE, HEADERS, PAPER_ROLE, PROGRESS_ROLE, SUMMARY_COLUMN,
                           PaperModel, translation_percent)
 from .design import (NAME, CollectionTitle, ItemTree, PaperDelegate, PaperTable, SailMark, SettingsGroup, SettingsPage, Switch,
@@ -115,7 +116,7 @@ HELP = """
 缺少 Markdown 的论文可在总结弹窗中另行允许先上传至 MinerU 转换。</li>
 <li>开关打开期间再勾选的论文会加入本批转换；取消勾选的会暂停。</li>
 <li>网络中断、Zotero 暂时关闭都会自动重试；超过重试次数的显示“失败，待重试”，修复后点击“重试失败”从原阶段继续，不会重复上传已完成的步骤。</li>
-<li>关闭主窗口会缩到系统托盘，转换继续；右键托盘图标选择“退出”才会完全退出。重新打开软件时开关默认关闭（设置中可改为“有未完成的转换时自动继续”）。</li>
+<li>缩到系统托盘后任务继续。右键托盘图标选择“退出”才会完全退出。重新启动时，文舟会取消上次排队的论文总结和翻译，需要时请重新提交。PDF 格式转换仍按设置决定是否继续。</li>
 </ul>
 <h3>AI 论文总结</h3>
 <ul>
@@ -159,7 +160,7 @@ PLUGIN_FOR_TRANSLATION = ("翻译本身不需要插件，会照常进行；生�
                           "安装方法：在 Zotero 的“工具 → 插件”中，点右上角齿轮 →“从文件安装插件…”，选择本软件提供的 XPI。")
 STATUS_FILTERS = [
     ("全部论文", None),
-    ("已勾选 / 进行中", ("已勾选", "排队中", "上传 PDF", "云端解析", "下载结果", "生成 Markdown", "添加到 Zotero", "等待 PDF")),
+    ("已勾选 / 进行中", ("已勾选", "排队中", "云端排队中", "上传 PDF", "云端解析", "下载结果", "生成 Markdown", "添加到 Zotero", "等待 PDF")),
     ("已完成", ("已完成",)),
     ("已有 Markdown（跳过）", ("已有 Markdown",)),
     ("失败 / 不可用", ("失败", "不可用")),
@@ -225,6 +226,13 @@ class Window(QMainWindow):
         self.resize(self.initial_size(self.screen().availableGeometry().size()))
         self._build()
         self._load_settings()
+        # Cancel the previous session's queues before any worker can claim a task.
+        summaries = self.store.cancel_summaries()
+        translations = self.store.cancel_translations()
+        if summaries or translations:
+            notice = f"已取消上次排队的总结 {summaries} 篇、翻译 {translations} 篇。需要时请重新提交。"
+            self.handle_event("log", notice)
+            self.statusBar().showMessage(notice, 15000)
         self.engine = Engine(self.store, self.conversion_settings(), self.config.token, self.config.pairing["token"],
                              self.config.work_dir, self.events.event.emit)
         self.engine.start()
@@ -236,6 +244,8 @@ class Window(QMainWindow):
         self.researcher.start()
         self.translator = Translator(self.store, self.config.data, self.config.llm_keys, self.config.pairing["token"],
                                      self.config.work_dir, self.config.home, self.events.event.emit)
+        self.engine.active_summaries = self.summarizer.progress
+        self.engine.active_translation = lambda: self.translator.active_key
         self.translator.start()
         self._tray()
         if not self.config.token:
@@ -303,6 +313,9 @@ class Window(QMainWindow):
         self.paper_search.setMaximumWidth(min(560, max(360, width // 4)))
         self.workspace_title.setVisible(height >= 540)
         self.sidebar.layout().setSpacing(1 if height < 540 else 4)
+        # Keep two rows of the collection tree visible at the minimum window height.
+        self.collection_layout.setSpacing(1 if height < 480 else 8)
+        self.collection_layout.setContentsMargins(0, 0, 0, 0 if height < 480 else 6)
         self.logs.setMaximumHeight(64 if height < 550 else 128)
 
     def _remember_sidebar_width(self, position, index):
@@ -385,6 +398,15 @@ class Window(QMainWindow):
         self.mineru_warning.clicked.connect(self._open_mineru_settings)
         self.mineru_warning.hide()
         self.statusBar().addPermanentWidget(self.mineru_warning)
+        self.price_status = label("")
+        self.price_status.setObjectName("muted")
+        self.statusBar().addPermanentWidget(self.price_status)
+        self.price_quick = Switch("DeepSeek 低价工作")
+        self.price_quick.setFixedWidth(self.price_quick.sizeHint().width())
+        self.statusBar().addPermanentWidget(self.price_quick)
+        self.price_switches = (self.price_quick, self.price_summary, self.price_translation)
+        for switch in self.price_switches:
+            switch.clicked.connect(self._save_price_schedule)
         self.statusBar().addPermanentWidget(label(f"PaperSail   {__version__}   "))
         self.statusBar().showMessage("就绪")
         self.resource_progress_text = QLabel()
@@ -445,6 +467,7 @@ class Window(QMainWindow):
     def _work_tab(self):
         work, layout = panel("workspace", (0, 0, 0, 0))
         left, ll = panel("side", (0, 0, 0, 6))
+        self.collection_layout = ll
         ll.setSpacing(8)
         self.sidebar_pages.addWidget(left)
         head = QHBoxLayout()
@@ -471,6 +494,9 @@ class Window(QMainWindow):
         self.include_sub = Switch("包含子分类")
         self.include_sub.toggled.connect(self.selection_changed)
         ll.addWidget(self.include_sub)
+        self.work_summary_auto = Switch("转换后自动总结")
+        self.work_summary_auto.setToolTip("开启后，确认转换的论文生成 Markdown 后会继续生成中英文总结。默认关闭。")
+        ll.addWidget(self.work_summary_auto)
         right, rl = panel("panel", (19, 17, 19, 8))
         toolbar = QHBoxLayout()
         toolbar.setContentsMargins(5, 3, 4, 2)
@@ -906,6 +932,61 @@ class Window(QMainWindow):
         toc.addLayout(appearance)
         return page
 
+    def _price_controls(self, form):
+        switch = Switch("DeepSeek 仅在低价时段启动新论文（总结与翻译共用，立即保存）")
+        form.addRow(switch)
+        info = label("")
+        info.setObjectName("muted")
+        info.setWordWrap(True)
+        form.addRow(info)
+        return switch, info
+
+    def _save_price_schedule(self, enabled):
+        previous = self.config.data["deepseek_offpeak"]
+        try:
+            if enabled:
+                self.translator.low_price_only = True
+                self.summarizer.low_price_only = True
+            self.config.data["deepseek_offpeak"] = enabled
+            self.config.save()
+        except (OSError, RuntimeError, ValueError) as error:
+            self.config.data["deepseek_offpeak"] = previous
+            self.statusBar().showMessage(str(error), 15000)
+        for switch in self.price_switches:
+            switch.setChecked(self.config.data["deepseek_offpeak"])
+        self.translator.low_price_only = self.config.data["deepseek_offpeak"]
+        self.summarizer.low_price_only = self.config.data["deepseek_offpeak"]
+        self._refresh_price()
+
+    def _refresh_price(self):
+        current = offpeak.now()
+        enabled = self.config.data["deepseek_offpeak"]
+        peak, change = offpeak.boundary(current)
+        stamp = enabled, current.replace(second=0, microsecond=0)
+        if getattr(self, "_price_stamp", None) == stamp:
+            return
+        self._price_stamp = stamp
+        blocked = enabled and peak
+        if hasattr(self, "engine") and getattr(self, "_price_state", None) != (enabled, blocked):
+            self.engine.command("price_window", enabled)
+        self._price_state = enabled, blocked
+        zone = QTimeZone(b"America/Los_Angeles")
+        def los_angeles(dt):
+            return QDateTime.fromSecsSinceEpoch(int(dt.timestamp()), zone).toString("MM-dd HH:mm t")
+        action = "恢复派发" if peak else "暂停派发"
+        state = "高峰" if peak else "低价"
+        note = (f"北京 {current:%m-%d %H:%M} · 当前{state}　|　洛杉矶 {los_angeles(current)}\n"
+                f"下次{action}　北京 {change:%m-%d %H:%M}　|　洛杉矶 {los_angeles(change)}\n"
+                "北京时间周一至周五 09:00–12:00、14:00–18:00 暂停启动新任务。周末及中国法定节假日全天低价。\n"
+                "已开始的论文继续处理至完成。跨入高峰后发出的请求可能按高峰价计费。")
+        if current.year not in offpeak.MOVING:
+            note += " 本年度尚未收录农历节日和清明日期，按普通工作日时段执行。"
+        for info in (self.price_summary_info, self.price_translation_info):
+            info.setText(note)
+        for switch in (*self.price_switches, self.price_status):
+            switch.setToolTip(note)
+        self.price_status.setText(f"{state} · 北京 {change:%m-%d %H:%M} {action}" if enabled else "")
+
     def _ai_group(self):
         group = SettingsGroup("AI 论文总结")
         form = QFormLayout(group)
@@ -913,6 +994,13 @@ class Window(QMainWindow):
         form.addRow("调用方式", self.summary_agent)
         self.summary_models = TaskModels(self.agent_panel, self.summary_agent, "summary", ChoiceBox)
         form.addRow("Agent 模型", self.summary_models)
+        self.summary_auto = Switch("PDF 转换为 Markdown 后自动生成 AI 总结")
+        self.summary_auto.setToolTip(self.work_summary_auto.toolTip())
+        form.addRow(self.summary_auto)
+        self.summary_auto.toggled.connect(self.work_summary_auto.setChecked)
+        self.work_summary_auto.toggled.connect(self.summary_auto.setChecked)
+        self.work_summary_auto.clicked.connect(self._save_work_summary_auto)
+        self.price_summary, self.price_summary_info = self._price_controls(form)
         self._llm_current = None
         self.llm_provider = ChoiceBox()
         for key, (label, *_rest) in PROVIDERS.items():
@@ -953,8 +1041,8 @@ class Window(QMainWindow):
         self.summary_kimi = {service: kimi_choice(service) for service in KIMI_EFFORTS}
         for box in self.summary_kimi.values():
             form.addRow("总结推理强度", box)
-        member_hint = QLabel("请用 Kimi Code 控制台创建的会员密钥。仅供个人交互使用。可手动选择多篇，"
-                             "按下方并行篇数处理。会员不触发后台自动总结，遇到限额不会改用付费接口。")
+        member_hint = QLabel("请使用 Kimi Code 会员密钥。开启自动总结后，只处理你确认转换的这批论文。"
+                             "后台扫描和重启恢复不会触发会员总结，遇到限额不会切换到付费接口。")
         member_hint.setObjectName("muted")
         member_hint.setWordWrap(True)
         form.addRow(member_hint)
@@ -966,7 +1054,6 @@ class Window(QMainWindow):
             for name, box in self.summary_kimi.items():
                 form.setRowVisible(box, service == name)
             form.setRowVisible(member_hint, service == "kimi_code")
-            form.setRowVisible(self.summary_auto, service != "kimi_code")
             fetch.setEnabled(api != "kimi_code")
             research = self.research_provider.currentData() or api
             self.research_effort_form.setRowVisible(self.research_effort, research=="deepseek")
@@ -978,7 +1065,7 @@ class Window(QMainWindow):
                                             "并发越高，占用的内存、带宽和单位时间内消耗的额度越多。")
         form.addRow("并行阅读论文数", self.summary_concurrency)
         form.addRow("总结输出", QLabel("中文和英文各一份 Markdown"))
-        outline = QLabel("研究对象与核心问题、研究思路与方法、研究内容与主要发现、结论与展望。按需展开理论与模型、数值算法。")
+        outline = QLabel("首段概括研究对象、方法和主要发现，便于检索。正文详述研究方法和关键结果，按需展开理论模型与数值算法。")
         outline.setWordWrap(True)
         form.addRow("全文结构", outline)
         self.budget = NumberBox()
@@ -1003,8 +1090,6 @@ class Window(QMainWindow):
         form.addRow("超长论文分段长度", self.part_tokens)
         for spin in (self.part_tokens, self.budget, self.max_output):
             spin.setMaximumWidth(220)
-        self.summary_auto = Switch("PDF 转换为 Markdown 后自动生成 AI 总结")
-        form.addRow(self.summary_auto)
         self.summary_vision = Switch("把论文图片一并发给支持视觉的模型，可能增加费用")
         self.summary_vision.setToolTip("按所选范围发送插图和 PDF 页面。仅抽样模式受图片上限约束。看图可能增加费用。")
         self.vision_max = NumberBox()
@@ -1068,6 +1153,7 @@ class Window(QMainWindow):
         form.addRow("调用方式", self.translate_agent)
         self.translate_models = TaskModels(self.agent_panel, self.translate_agent, "translate", ChoiceBox)
         form.addRow("Agent 模型", self.translate_models)
+        self.price_translation, self.price_translation_info = self._price_controls(form)
         self.translate_provider = ChoiceBox()
         self.translate_provider.addItem("沿用总结页的 API 配置", "")
         for key, (label, *_rest) in PROVIDERS.items():
@@ -1109,6 +1195,10 @@ class Window(QMainWindow):
         self.translate_qps.setMaximumWidth(220)
         self.translate_qps.setToolTip("同时发给大模型的翻译请求数；越大越快，服务商限流（HTTP 429）时调小")
         form.addRow("同时翻译的请求数", self.translate_qps)
+        self.translate_context = Switch("参考相邻正文并精简提示词（需翻译引擎 2.10.2 或更高版本）")
+        self.translate_context.setToolTip("双语 PDF 的 API 翻译会按阅读顺序附带前后各至多两段原文摘录。"
+                                          "位置不确定时不附加。关闭后沿用原翻译提示词。")
+        form.addRow(self.translate_context)
         agent_hint = QLabel("翻译和总结可以选不同的模型。翻译逐批调用，输入量可能远超原文，建议先试一篇。")
         agent_hint.setObjectName("muted")
         agent_hint.setWordWrap(True)
@@ -1126,7 +1216,7 @@ class Window(QMainWindow):
             for key, box in self.translate_efforts.items():
                 form.setRowVisible(box, not local and active == key)
             self.translate_model.setEnabled(bool(self.translate_provider.currentData()))
-            for control in (model_row, key_hint, self.translate_qps):
+            for control in (model_row, key_hint, self.translate_qps, self.translate_context):
                 form.setRowVisible(control, not local)
             form.setRowVisible(agent_hint, local)
         self.translate_agent.currentIndexChanged.connect(update_mode)
@@ -1145,7 +1235,7 @@ class Window(QMainWindow):
         self.translate_refs.addItem("翻译参考文献（与 Doc2X 相同，人名、期刊缩写、DOI 保持原样）", "translate")
         self.translate_refs.addItem("参考文献保留原文", "keep")
         form.addRow("参考文献", self.translate_refs)
-        self.translate_terms = Switch("翻译前先让模型通读全文提取专业术语，全文统一译法（推荐；约多用三成 tokens）")
+        self.translate_terms = Switch("翻译前分批提取专业术语，全文统一译法（会额外消耗 tokens）")
         form.addRow(self.translate_terms)
         self.translate_mono = Switch("同时生成只有译文的 PDF（译文_作者_论文名称.pdf，也加入论文条目）")
         form.addRow(self.translate_mono)
@@ -1430,7 +1520,7 @@ class Window(QMainWindow):
         if not self.checked_rows() and self.selected_collections():
             self._request_review("summary")
             return
-        busy = ("排队中", "等待中", "等待重试", "待更新插件", "添加到 Zotero")
+        busy = ("排队中", "等待中", "等待低价", "等待重试", "待更新插件", "添加到 Zotero")
         rows = [r for r in self.checked_rows()
                 if r["markdowns"] and not r.get("standalone") and not r.get("summaries") and r.get("summary_status") not in busy
                 and "summaries" not in r.get("failed_tasks", {})]
@@ -1567,6 +1657,9 @@ class Window(QMainWindow):
         self.budget.setValue(d["summary_budget"])
         self.max_output.setValue(d["summary_max_output"])
         self.summary_auto.setChecked(d["summary_auto"])
+        for switch in self.price_switches:
+            switch.setChecked(d["deepseek_offpeak"])
+        self._refresh_price()
         self.summary_vision.setChecked(d["summary_vision"])
         self.vision_max.setValue(d["summary_vision_max"])
         self.index_images.setCurrentIndex(max(0,self.index_images.findData(d["summary_index_images"])))
@@ -1582,6 +1675,7 @@ class Window(QMainWindow):
         self.translate_font.setCurrentIndex(max(0, self.translate_font.findData(d["translate_font"])))
         self.translate_refs.setCurrentIndex(1 if d["translate_keep_refs"] else 0)
         self.translate_terms.setChecked(d["translate_auto_terms"])
+        self.translate_context.setChecked(d["translate_context"])
         self.translate_mono.setChecked(d["translate_mono"])
         self.translate_tables.setChecked(d.get("translate_tables", False))
         for task in ("summary", "translate"):
@@ -1622,6 +1716,19 @@ class Window(QMainWindow):
             walk(self.tree.topLevelItem(n))
         self._checked_folders = tuple(selected)
         return selected
+
+    def _save_work_summary_auto(self, checked):
+        previous = self.config.data["summary_auto"]
+        self.config.data["summary_auto"] = checked
+        try:
+            self.config.save()
+        except (ValueError, OSError, RuntimeError) as error:
+            self.config.data["summary_auto"] = previous
+            self.summary_auto.setChecked(previous)
+            self.statusBar().showMessage(str(error), 15000)
+            return
+        self.engine.command("configure", (self.conversion_settings(), self.config.token))
+        self.summarizer.command("configure", (self.config.data, self.config.llm_keys))
 
     def conversion_settings(self):
         provider = self.config.data["llm_provider"]
@@ -1674,6 +1781,7 @@ class Window(QMainWindow):
                 "translate_qps": self.translate_qps.value(), "translate_font": self.translate_font.currentData(),
                 "translate_keep_refs": self.translate_refs.currentData() == "keep",
                 "translate_auto_terms": self.translate_terms.isChecked(), "translate_mono": self.translate_mono.isChecked(),
+                "translate_context": self.translate_context.isChecked(),
                 "translate_tables": self.translate_tables.isChecked()})
             self.config.data.update({
                 "theme": self.theme.currentData(),
@@ -1928,6 +2036,21 @@ class Window(QMainWindow):
         missing = missing_items(kind, papers, watching=self._watching, has_token=bool(self.config.token))
         self._confirm_review(kind, scope, len(papers), missing)
 
+    def _conversion_summary_notice(self):
+        if not self.summary_auto.isChecked():
+            return ""
+        return " 本批论文转换完成后将自动发送正文并生成中英文总结。" + self._summary_notice()
+
+    def _start_conversion(self, keys, *, review=False):
+        # Membership uses the existing explicitly confirmed convert-then-summarise flow.
+        # Startup recovery and background scans never enter this user action.
+        settings = self.config.data
+        member_batch = settings["summary_auto"] and membership_summary(settings)
+        if review or member_batch:
+            self.engine.command("start_review", (keys, member_batch))
+        else:
+            self.engine.command("start", keys)
+
     def _confirm_review(self, kind, scope, total, missing):
         if self.smoke:
             return
@@ -1940,8 +2063,8 @@ class Window(QMainWindow):
         member = False
         if kind == "markdown":
             detail = "是否立即将原文 PDF 上传至 MinerU 并转换为 Markdown？将使用 MinerU 额度。"
-            if settings["summary_auto"] and not membership_summary(settings):
-                detail += " 已开启自动总结，转换后将向配置的模型发送正文。" + self._summary_notice()
+            detail += self._conversion_summary_notice()
+            member = settings["summary_auto"] and membership_summary(settings)
         else:
             if kind == "translation":
                 provider, model, _ = translation_model(settings)
@@ -1978,7 +2101,7 @@ class Window(QMainWindow):
                 return
             if kind == "markdown":
                 if dialog.direct:
-                    self.engine.command("start_review", ([r["key"] for r in dialog.direct], False))
+                    self._start_conversion([r["key"] for r in dialog.direct], review=True)
             else:
                 if dialog.direct:
                     worker = self.summarizer if kind == "summary" else self.translator
@@ -2010,8 +2133,8 @@ class Window(QMainWindow):
         names = "\n".join(f"· {r['title'][:60]}  {r['pdf_name']}" for r in papers[:8])
         if len(papers) > 8:
             names += f"\n…… 等共 {len(papers)} 篇，可展开详细信息核对全部文件。"
-        if self.summary_auto.isChecked() and not self.summary_auto.isHidden():
-            names += "\n自动总结已开启，将向配置的模型发送正文。" + self._summary_notice()
+        if notice := self._conversion_summary_notice():
+            names += "\n" + notice
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Question)
         box.setWindowTitle("发现新增或未转换的论文 PDF")
@@ -2028,7 +2151,7 @@ class Window(QMainWindow):
             for row in papers:
                 row["selected"] = True
             self.engine.command("choice", (keys, True))
-            self.engine.command("start", keys)
+            self._start_conversion(keys)
 
     def retry_selected(self):
         rows = self.checked_rows()
@@ -2073,15 +2196,14 @@ class Window(QMainWindow):
         if pending and not self.smoke:
             uploads = sum(r.get("conversion_stage") not in ACTIVE or r.get("conversion_stage") == "queued" for r in pending)
             names = "\n".join("• " + (r["pdf_name"] or r["title"]) for r in pending[:10])
-            auto = ("新转换完成后将自动总结。" + self._summary_notice()) if (
-                self.summary_auto.isChecked() and not self.summary_auto.isHidden()) else ""
+            auto = self._conversion_summary_notice()
             answer = QMessageBox.question(self, "开始转换",
                 f"待提交 {uploads} 篇，继续原阶段 {len(pending)-uploads} 篇。上传会使用 MinerU 额度。{auto}\n"
                 f"{names}\n确定开始吗？")
             if answer != QMessageBox.StandardButton.Yes:
                 return
         if self.save_settings():
-            self.engine.command("start", [r["key"] for r in pending])
+            self._start_conversion([r["key"] for r in pending])
 
     def _open_mineru_settings(self):
         self.restore()
@@ -2244,11 +2366,12 @@ class Window(QMainWindow):
             return
         if "markdown" in kinds:
             if QMessageBox.question(self, "重新转换", f"已删除《{paper['title'][:60]}》的 Markdown。\n\n"
-                                                  "现在重新转换这篇论文的 PDF 吗？（会消耗 MinerU 额度）") \
+                                                  "现在重新转换这篇论文的 PDF 吗？（会消耗 MinerU 额度）"
+                                                  + self._conversion_summary_notice()) \
                     == QMessageBox.StandardButton.Yes:
                 if self.save_settings():
                     self.engine.command("choice", ([paper["key"]], True))
-                    self.engine.command("start", [paper["key"]])
+                    self._start_conversion([paper["key"]])
             return
         if any(item["key"] not in data.get("removed_summaries", ()) for item in paper.get("summaries", [])):
             return
@@ -2644,6 +2767,7 @@ class Window(QMainWindow):
     def refresh_progress(self):
         if not hasattr(self, "summarizer"):
             return
+        self._refresh_price()
         model = self.paper_model
         model.update_readings({k: percent for k, percent in self.summarizer.progress().items()
                                if k in model.positions and model.rows[model.positions[k]].get("summary_status")

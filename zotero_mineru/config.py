@@ -83,6 +83,7 @@ DEFAULTS = {
     "summary_aliases": "",
     "summary_agent": "", "translate_agent": "", "agent_paths": {}, "agent_models": {}, "agent_efforts": {},
     "summary_language": "zh", "summary_auto": False, "summary_note": False,
+    "deepseek_offpeak": False,
     "summary_workflow": "bilingual", "summary_focus": "",
     # deep: 逐段精读全文 → 综合撰写 → 核对补全；quick: 单次通读。
     # 0 = 自动：不自行限制输入/输出长度，按模型上下文与输出上限处理；超长论文才分段（每段 summary_part_tokens）。
@@ -104,8 +105,9 @@ DEFAULTS = {
     "translate_deepseek_effort": "none", "translate_openai_effort": "", "translate_custom_effort": "",
     "translate_rich_text": False,
     "translate_keep_refs": False, "translate_auto_terms": True, "translate_mono": False,
+    "translate_context": True,
     "translate_tables": False,
-    "settings_version": 3,
+    "settings_version": 4,
     "check_updates": True, "download_updates": False,
     "check_engine_updates": True, "auto_install_engine": False,
 }
@@ -148,7 +150,13 @@ class Config:
                 self.data["summary_index_images"] = "sample"
             if saved.get("settings_version", 0) < 3:
                 # 2.1 capped output at 8192 tokens, which truncated thinking models; lengths are automatic now.
-                self.data.update(summary_budget=0, summary_max_output=0, summary_part_tokens=30000, settings_version=3)
+                self.data.update(summary_budget=0, summary_max_output=0, summary_part_tokens=30000)
+            if saved.get("settings_version", 0) < 4:
+                # The old Kimi Code form hid this checkbox while still saving its stale value.
+                from .llm import membership_summary
+                if membership_summary(self.data):
+                    self.data["summary_auto"] = False
+                self.data["settings_version"] = 4
             if saved.get("token_dpapi"):
                 try:
                     self.token = _dpapi(base64.b64decode(saved["token_dpapi"]), True).decode("utf-8")

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from .clients import (BILINGUAL_PREFIX, MONO_PREFIX, ServiceError, ZoteroClient, is_bilingual_attachment,
                       is_markdown_attachment, is_translated_pdf, safe_message)
+from . import offpeak
 from .config import BRIDGE_TRANSLATION_PROTOCOL
 from .llm import PROVIDERS, TRANSLATE_EFFORTS, kimi_flash, translation_effort, translation_effort_key
 from .agent_discovery import spec
@@ -149,6 +150,10 @@ def outcome(result: dict) -> tuple[str, list[str]]:
     line = (f"{result.get('pages', 0)} 页，{usage.get('calls', 0)} 次调用，输入约 {usage.get('input', 0)} / "
             f"输出 {usage.get('output', 0)} tokens，用时约 {minutes} 分钟")
     warnings = list(result.get("quality", {}).get("warnings", []))
+    context = result.get("context")
+    if context and context.get("rows"):
+        line += (f"，定位 {context.get('matched', 0)}/{context['rows']} 个文本块，"
+                 f"{context.get('context_rows', 0)} 个参考相邻正文")
     if result.get("missing_glyphs"):
         warnings.append("字体缺字：" + "".join(result["missing_glyphs"][:10]))
     if result.get("broken_chars"):
@@ -181,8 +186,12 @@ class Translator(threading.Thread):
         self.cancelled = threading.Event()
         self.process: subprocess.Popen | None = None
         self.outdated_warned = False
+        self.low_price_only = settings.get("deepseek_offpeak", False)
+        self.active_key = ""
 
     def command(self, action: str, data=None, *, sources=None):
+        if action == "configure":
+            self.low_price_only = data[0].get("deepseek_offpeak", False)
         if action == "enqueue":
             if sources is None:
                 _, sources = self.store.paper_choices([key for key, _ in data])
@@ -273,9 +282,13 @@ class Translator(threading.Thread):
     def process_one(self):
         if self.stopping.is_set():
             return
-        job = self.store.next_task("translations")
+        waiting = offpeak.blocked(self.low_price_only) and offpeak.applies(self.settings, "translate")
+        job = self.store.next_task("translations", allow_queued=not waiting)
         if not job or self.cancelled.is_set():
             return
+        # The job stays queued in SQLite until its PDF exists. Keep the live key
+        # separate so a price change never labels a running worker as waiting.
+        self.active_key = job["key"] if job["stage"] == "queued" else ""
         try:
             self.advance(job)
         except Exception as error:
@@ -298,6 +311,7 @@ class Translator(threading.Thread):
                 count = self.store.pause_member_queue("translations", job["meta"]["destination"])
                 self.log(f"Kimi Code 已暂停 {count} 篇待翻译论文。检查会员权限和额度后可勾选并点击“重试失败”。")
         finally:
+            self.active_key = ""
             self.emit("translations", None)
 
     def _progress(self, key: str, text: str):
@@ -407,6 +421,7 @@ class Translator(threading.Thread):
                    "font": self.settings.get("translate_font", "serif"),
                    "keep_references": self.settings.get("translate_keep_refs", False),
                    "auto_terms": self.settings.get("translate_auto_terms", True),
+                   "context": not agent and self.settings.get("translate_context", True),
                    "glossary": str(self.glossary) if self.glossary.is_file() else "", "page_count": pages}
         if not agent and (effort_key := translation_effort_key(provider, model)):
             request[f"translate_{effort_key}_effort"] = translation_effort(self.settings, provider, model)
@@ -441,10 +456,13 @@ class Translator(threading.Thread):
                 if not bridge.client.usage_reported:
                     result["usage"].update(input="未知", output="未知")
         else:
+            # Admission happens once per paper, never between paragraphs.
             result = run(secret)
         if self.cancelled.is_set() or self.stopping.is_set() or key not in self.store.statuses("translations", [key]):
             return  # stopped while the engine was working
         line, warnings = outcome(result)
+        if request.get("context") and "context" not in result:
+            warnings.append("当前引擎不支持相邻正文，请在“关于与更新”中启用 2.10.2 或更高版本。")
         dual, mono = Path(result["dual"]), Path(result["mono"]) if result.get("mono") else None
         if agent and not (result.get("labels_restored") or result.get("quality")):
             restored = preserve_figure_labels(dual)
@@ -474,6 +492,7 @@ class Translator(threading.Thread):
                 mono = publish_file(output_root, mono.name, key, source=mono)
             shutil.rmtree(folder, ignore_errors=True)
         meta = {"source": str(source), "source_key": source_key, "source_sha": source_sha,
+                "context": result.get("context"),
                 "mode": self.settings["storage_mode"], "base_name": base_name,
                 "model": result.get("model", ""),
                 **{name: result.get(name) for name in ("pages", "usage", "paragraphs", "seconds", "untranslated_pages",

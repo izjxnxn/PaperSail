@@ -24,6 +24,19 @@ _ROLES = {
     "rowHover": ("#eaf3ff", "#25364a"),
     "danger": ("#c63631", "#ff817c"),
     "warning": ("#fff0ee", "#502d2e"),
+    # Work list status backgrounds and text, paired for the two appearances.
+    "doneBg": ("#d8f5e4", "#183f33"),
+    "doneText": ("#10653e", "#83e7b5"),
+    "activeBg": ("#c3e0ff", "#104d86"),
+    "activeText": ("#08489c", "#c7e4ff"),
+    "queuedBg": ("#ffedc2", "#523b14"),
+    "queuedText": ("#844500", "#ffcf77"),
+    "waitingBg": ("#ede3ff", "#432e61"),
+    "waitingText": ("#6331a2", "#dabeff"),
+    "idleBg": ("#edf0f4", "#393b42"),
+    "idleText": ("#535e70", "#c5ccd9"),
+    "errorBg": ("#ffe0dd", "#5b272d"),
+    "errorText": ("#ab2527", "#ffaaa8"),
 }
 
 LIGHT_COLORS = {name: pair[0] for name, pair in _ROLES.items()}

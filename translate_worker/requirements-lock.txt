@@ -19,6 +19,7 @@ httpx==0.29.0
 httpx2==2.18.1
 hyperscan==0.9.1
 idna==3.22
+ijson==3.6.0
 imageio==2.38.2
 jiter==0.21.0
 joblib==1.6.0
@@ -70,3 +71,4 @@ typing-extensions==4.16.0
 typing-inspection==0.4.5
 urllib3==2.8.1
 xsdata==26.12
+zstandard==0.26.0

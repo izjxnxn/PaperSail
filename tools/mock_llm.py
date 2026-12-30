@@ -34,6 +34,9 @@ def fake(text: str) -> str:
 
 
 def answer(prompt: str) -> str:
+    if "## Here is the input:" in prompt:
+        items = json.loads(prompt.rpartition("## Here is the input:")[2])
+        return json.dumps([{"id": item["id"], "output": fake(item["input"])} for item in items], ensure_ascii=False)
     start = prompt.find("[\n  {")
     if start >= 0:
         items, _ = json.JSONDecoder().raw_decode(prompt[start:])

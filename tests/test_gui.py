@@ -782,7 +782,8 @@ class CheckboxTests(unittest.TestCase):
         self.assertFalse(a.isHidden() or b.isHidden())
         self.assertEqual([a.itemData(i) for i in range(a.count())], ["low", "high", "max"])
         self.assertEqual((a.currentData(), b.currentData()), ("high", "low"))
-        self.assertTrue(w.summary_auto.isHidden())
+        self.assertFalse(w.summary_auto.isHidden())
+        self.assertFalse(w.work_summary_auto.isChecked())
         a.setCurrentIndex(a.findData("low"))
         b.setCurrentIndex(b.findData("max"))
         self.assertTrue(w.save_settings())
@@ -855,6 +856,52 @@ class CheckboxTests(unittest.TestCase):
         self.assertFalse(hasattr(w, "show_quality"))
         self.assertTrue(w.save_settings())
         self.assertEqual(w.config.data["summary_workflow"], "bilingual")
+
+    def test_work_auto_switch_is_synced_and_persisted(self):
+        w = self.window
+        self.assertFalse(w.work_summary_auto.isChecked() or w.summary_auto.isChecked())
+        self.assertFalse(w.work_summary_auto.isHidden())
+        self.assertEqual(w._conversion_summary_notice(), "")
+        w.work_summary_auto.click()
+        self.assertTrue(w.summary_auto.isChecked())
+        self.assertTrue(Config(w.config.home).data["summary_auto"])
+        self.assertIn("自动", w._conversion_summary_notice())
+        w.summary_auto.click()
+        self.assertFalse(w.work_summary_auto.isChecked())
+        self.assertTrue(w.save_settings())
+        self.assertFalse(Config(w.config.home).data["summary_auto"])
+        with mock.patch.object(w.config, "save", side_effect=OSError("只读")):
+            w.work_summary_auto.click()
+        self.assertFalse(w.work_summary_auto.isChecked() or w.summary_auto.isChecked() or w.config.data["summary_auto"])
+
+    def test_kimi_auto_only_for_confirmed_conversion(self):
+        w = self.window
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("kimi_code"))
+        w.llm_key.setText("test-member")
+        self.assertTrue(w.save_settings())
+        w.work_summary_auto.click()
+        self.assertIn("会员额度", w._conversion_summary_notice())
+        self.assertTrue(Config(w.config.home).data["summary_auto"])
+        w.summarizer.close()
+        w.summarizer.join(5)
+        self.service.paper("PDFONLY1", "Confirmed conversion")
+        self.service.pdf("SOURCE01", "PDFONLY1", "first.pdf")
+        w.engine.mineru_factory = self.service.engine.mineru_factory
+        w.engine.stable_seconds = 0
+        with mock.patch.object(w, "smoke", False), mock.patch.object(ReviewDialog, "exec", return_value=1):
+            w.scan_button.click()
+            self.wait(lambda: "PDFONLY1" in w.store.summaries())
+        self.assertEqual(w.store.job("PDFONLY1")["stage"], "done")
+        meta = w.store.summaries()["PDFONLY1"]["meta"]
+        self.assertTrue(meta["approved"])
+        self.assertFalse(meta["auto"])
+        self.assertEqual(meta["destination"][0], "kimi_code")
+        with mock.patch.object(w.engine, "command") as command:
+            w._start_conversion(["PARENT01"])
+            command.assert_called_once_with("start_review", (["PARENT01"], True))
+            w.work_summary_auto.click()
+            w._start_conversion(["PARENT02"])
+            command.assert_called_with("start", ["PARENT02"])
 
     def test_review_confirm_converts_only_missing_and_chains_on_explicit_consent(self):
         w = self.window

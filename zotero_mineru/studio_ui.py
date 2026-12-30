@@ -677,7 +677,7 @@ class Studio(QDialog):
             return
 
         def run(cancel, progress):
-            client = client_for(self.config, cancel)
+            client = client_for(self.config, cancel, progress)
             translate(self.doc, rows, client, terms, cancel, progress, lambda d: save_project(self.work, d))
 
         def finish(_):

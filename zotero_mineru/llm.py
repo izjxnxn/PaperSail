@@ -184,6 +184,7 @@ class LLMClient:
             self.provider == "deepseek" and self.model == "deepseek-v4-pro"
             and self.base in ("https://api.deepseek.com", "https://api.deepseek.com/v1"))
         self.cancelled = lambda: False
+        self.low_price_only = None
         self.requests_sent = 0
 
     @property
@@ -211,6 +212,10 @@ class LLMClient:
         return self.base + path
 
     def _post(self, path: str, body: dict) -> dict:
+        if self.low_price_only is not None:
+            from .offpeak import wait_for_window
+            if not wait_for_window(self.low_price_only, self.cancelled):
+                raise ServiceError("已停止等待 DeepSeek 低价时段。")
         try:
             response = self.session.post(self._url(path), json=body, headers=self._headers(), timeout=(20, self.timeout))
         except requests.Timeout:

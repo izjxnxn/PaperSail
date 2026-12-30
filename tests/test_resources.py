@@ -17,9 +17,9 @@ from tools.audit_release import Audit
 
 
 class ResourceTests(unittest.TestCase):
-    def test_worker_download_uses_the_release_containing_292(self):
+    def test_worker_download_uses_the_published_release(self):
         self.assertEqual(resources.WORKER_URL,
-                         "https://github.com/izjxnxn/PaperSail/releases/download/v4.0.1/BabelDocWorker-2.10.1-Windows-x64.zip")
+                         "https://github.com/izjxnxn/PaperSail/releases/download/v4.0.7/BabelDocWorker-2.10.3-Windows-x64.zip")
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -89,11 +89,13 @@ class ResourceTests(unittest.TestCase):
         response.headers = {"Content-Length": str(len(payload))}
         response.iter_content.return_value = [payload[:25], payload[25:]]
         progress = []
+        url = "https://example.invalid/" + resources.WORKER_ARCHIVE
         with mock.patch.object(resources.requests, "get", return_value=response) as get, \
+                mock.patch.object(resources, "WORKER_URL", url), \
                 mock.patch.object(resources, "WORKER_SHA256", digest):
             result = resources.download_worker(self.home, progress.append, self.cancelled)
         self.assertTrue(result.is_file())
-        self.assertEqual(get.call_args.args[0], resources.WORKER_URL)
+        self.assertEqual(get.call_args.args[0], url)
         self.assertTrue(any("校验" in event["text"] for event in progress))
         self.assertEqual([e["percent"] for e in progress if e["phase"] == "download"][-1], 100)
         install = [e["percent"] for e in progress if e["phase"] == "install"]

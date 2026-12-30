@@ -48,10 +48,20 @@ def write_terms(path, terms):
         temp.unlink(missing_ok=True)
 
 
-def client_for(config, cancel):
+def client_for(config, cancel, progress=None):
     provider, model, base = translation_model(config.data)
     client = translation_client(config.data, provider, config.llm_keys.get(provider, ""), model, base)
     client.cancelled = cancel.is_set
+    from . import offpeak
+    # A studio action uses one client for all selected rows of a single PDF.
+    if offpeak.deepseek(provider, base):
+        def enabled():
+            return config.data.get("deepseek_offpeak", False)
+        if progress and offpeak.blocked(enabled()):
+            progress("等待 DeepSeek 低价时段，开始后将连续翻译本次所选段落。")
+        if not offpeak.wait_for_window(enabled, cancel.is_set):
+            client.session.close()
+            raise InterruptedError()
     return client
 
 

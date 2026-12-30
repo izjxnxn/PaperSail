@@ -353,6 +353,21 @@ class PaperTable(HighlightRows, QTreeView):
             self.empty.setGeometry(self.viewport().rect())
 
 
+def status_tone(text):
+    """Use the same colour for the same state across conversion, summary and translation."""
+    if any(word in text for word in ("失败", "不可用", "移除")):
+        return "error"
+    if text.startswith(("已有", "已完成")):
+        return "done"
+    if "排队" in text:
+        return "queued"
+    if text.startswith(("等待", "待更新", "已暂停", "暂停")):
+        return "waiting"
+    if text.startswith(("未", "暂无", "已勾选")):
+        return "idle"
+    return "active"
+
+
 class PaperDelegate(QStyledItemDelegate):
     """Use a two-line title and restrained status indicators without changing the model or its roles."""
     def sizeHint(self, option, index):
@@ -400,14 +415,16 @@ class PaperDelegate(QStyledItemDelegate):
         font = painter.font()
         font.setPixelSize(12)
         painter.setFont(font)
-        if not text or text in ("—", "未总结", "未翻译", "未勾选", "暂无 PDF", "未加入本批"):
+        if not text or text == "—":
             painter.setPen(QColor(color("muted")))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
             return
-        error = any(word in text for word in ("失败", "不可用", "移除"))
-        bg = color("warning" if error else "field")
-        fg = color("danger" if error else "secondary")
-        complete = text.startswith(("已有", "已完成"))
+        tone = status_tone(text)
+        bg = color(tone + "Bg")
+        fg = color(tone + "Text")
+        complete = tone == "done"
+        if text == "已勾选":
+            text = "已勾选 · 未开始"
         width = min(rect.width() - 6, painter.fontMetrics().horizontalAdvance(text) + (34 if complete else 20))
         pill = QRectF(rect.center().x() - width/2, rect.center().y() - 12, width, 25)
         painter.setPen(Qt.PenStyle.NoPen)
@@ -417,7 +434,7 @@ class PaperDelegate(QStyledItemDelegate):
             painter.setBrush(QColor(color("blue")))
             painter.drawRoundedRect(QRectF(pill.left()+4, pill.bottom()-3, (width-8)*min(100,max(0,percent))/100, 3), 1, 1)
         if complete:
-            painter.setPen(QPen(QColor(color("muted")), 1.4))
+            painter.setPen(QPen(QColor(fg), 1.4))
             x, y = pill.left()+9, pill.center().y()
             painter.drawLine(x, y, x+3, y+3)
             painter.drawLine(x+3, y+3, x+9, y-3)

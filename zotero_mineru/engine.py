@@ -86,6 +86,8 @@ class Engine(threading.Thread):
         self.manual: set[str] = set()
         self.requested = None
         self.summary_after = {}
+        self.active_summaries = lambda: ()
+        self.active_translation = lambda: ""
         self.observed: dict[str, tuple] = {}
         # Papers queued since the switch was turned on; the switch turns itself off once they have all finished.
         self.batch: set[str] = set()
@@ -277,6 +279,9 @@ class Engine(threading.Thread):
             self.log(f"已按选择恢复 {len(restored)} 个失败任务。")
             self.publish()
         elif action == "publish":
+            self.publish()
+        elif action == "price_window":
+            self.settings["deepseek_offpeak"] = data
             self.publish()
         elif action == "trash":
             self.trash(*data)
@@ -494,6 +499,12 @@ class Engine(threading.Thread):
         return self._display_rows(papers, fetched)
 
     def _display_rows(self, papers, fetched):
+        from . import offpeak
+        paused = offpeak.blocked(self.settings.get("deepseek_offpeak"))
+        hold_summary = paused and offpeak.applies(self.settings, "summary")
+        hold_pdf = paused and offpeak.applies(self.settings, "translate")
+        reading = self.active_summaries() if hold_summary else ()
+        translating = self.active_translation() if hold_pdf else ""
         keys = [p["key"] for p in papers]
         jobs = self.store.statuses("jobs", keys)
         summaries = self.store.statuses("summaries", keys)
@@ -526,6 +537,8 @@ class Engine(threading.Thread):
                 row.update(summary_status="未总结", summary_detail="上次生成的总结卡片已被删除，可重新生成")
             elif summary:
                 row.update(summary_status=summary_label(summary), summary_detail=summary["error"] or summary["progress"])
+                if hold_summary and summary["stage"] == "queued" and paper["key"] not in reading:
+                    row.update(summary_status="等待低价", summary_detail="DeepSeek 高峰时段，低价时自动开始本篇总结。")
             else:
                 row.update(summary_status="—" if not paper["markdowns"] else "未总结", summary_detail="")
             translation = translations.get(paper["key"])
@@ -539,6 +552,8 @@ class Engine(threading.Thread):
             elif translation and translation["stage"] != "done":
                 row.update(translation_status=translation_label(translation),
                            translation_detail=translation["error"] or translation["progress"])
+                if hold_pdf and translation["stage"] == "queued" and paper["key"] != translating:
+                    row.update(translation_status="等待低价", translation_detail="DeepSeek 高峰时段，低价时自动开始本篇翻译。")
             elif translation and translation.get("preview"):
                 row.update(translation_status="未翻译", translation_detail=translation["progress"])
             elif translation:
@@ -557,7 +572,10 @@ class Engine(threading.Thread):
                 elif not paper["selected"] and not paper.get("preview"):
                     row.update(status="未勾选", detail="已取消勾选，任务暂停")
                 elif stage in STATES:
-                    row.update(status=STATES[stage], detail=job["error"] or job["progress"])
+                    label = STATES[stage]
+                    if stage == "parsing" and job["progress"].startswith("云端排队中"):
+                        label = "云端排队中"
+                    row.update(status=label, detail=job["error"] or job["progress"])
                     if stage in ACTIVE and not (self.watching or paper["key"] in self.manual):
                         row["detail"] = (row["detail"] + " · " if row["detail"] else "") + "打开“开始转换”开关后继续"
             if paper.get("standalone"):

@@ -36,7 +36,7 @@ else:
 sys.modules["pymupdf.layout"] = None
 
 PROMPT_VERSION = "zmt-292"
-WORKER_VERSION = "2.10.1"
+WORKER_VERSION = "2.10.3"
 STAGES = {  # BabelDOC stage names → what the user sees
     "Parse PDF and Create Intermediate Representation": "解析 PDF", "DetectScannedFile": "检查是否扫描版",
     "Parse Page Layout": "识别版面", "Parse Paragraphs": "识别段落", "Parse Formulas and Styles": "识别公式与样式",
@@ -111,6 +111,11 @@ def make_translator(job: dict, key: str):
             self.add_cache_impact_parameters("model", f"{job['provider']}|{job['model']}")
             self.add_cache_impact_parameters("effort", translation_effort(job, job["provider"], job["model"]))
             self.review = SegmentReview(job.get("divisions", []))
+            self.context = None
+            if job.get("context"):
+                from translate_worker.context import PaperContext
+                self.context = PaperContext(job.get("source_pages"))
+                self.add_cache_impact_parameters("source_context", "v1-96-64")
             if job.get("glossary") and Path(job["glossary"]).is_file():
                 from zotero_mineru.markdown import fingerprint
                 self.add_cache_impact_parameters("glossary", fingerprint(Path(job["glossary"])))
@@ -136,6 +141,8 @@ def make_translator(job: dict, key: str):
             # One HTTP session per worker thread.
             if not hasattr(self.local, "client"):
                 client = translation_client(job, job["provider"], key, job["model"], job.get("base", ""), timeout=300)
+                if job.get("low_price_flag"):
+                    client.low_price_only = Path(job["low_price_flag"]).is_file
                 client.extra = dict(THINKING_OFF.get(job["provider"], {}))
                 self.local.client = client
             return self.local.client
@@ -163,7 +170,11 @@ def make_translator(job: dict, key: str):
             if text is None:
                 return None
             call = super().llm_translate
-            return self.review.review(text, lambda value: call(value, ignore_cache, rate_limit_params))
+            def send(value):
+                return call(value, ignore_cache, rate_limit_params)
+            if self.context:
+                return self.context.prepare(text, self.review, send)
+            return self.review.review(text, send)
 
         def do_llm_translate(self, text, rate_limit_params: dict = None):
             if text is None:  # BabelDOC's capability probe
@@ -457,7 +468,19 @@ def translate(job: dict, key: str) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     selected = translated_pages(job["input"]) if job.get("keep_references") else None
-    config = TranslationConfig(
+    pages_per_part = 50
+
+    class ContextConfig(TranslationConfig):
+        def get_stage_capture_file_path(self, stage):
+            if stage != "styles":
+                return None
+            path = super().get_stage_capture_file_path(stage)
+            translator.context.start(path, self._capture_part_index * pages_per_part)
+            return path
+
+    config_type = ContextConfig if translator.context else TranslationConfig
+    config = config_type(
+        capture_stages=bool(translator.context),
         pages=selected,
         translator=translator, input_file=job["input"], lang_in=job["lang_in"], lang_out=job["lang_out"],
         doc_layout_model=layout, output_dir=output_dir, working_dir=work,
@@ -472,7 +495,7 @@ def translate(job: dict, key: str) -> None:
         auto_extract_glossary=job.get("auto_terms", True), save_auto_extracted_glossary=False,
         glossaries=glossaries or None, custom_system_prompt=system_prompt(job["lang_out"], job.get("keep_references", False)),
         disable_same_text_fallback=bool(job.get("keep_references")),
-        split_strategy=TranslationConfig.create_max_pages_per_part_split_strategy(50) if pages > 80 else None,
+        split_strategy=TranslationConfig.create_max_pages_per_part_split_strategy(pages_per_part) if pages > 80 else None,
     )
     result = None
 
@@ -498,7 +521,11 @@ def translate(job: dict, key: str) -> None:
             elif kind == "error":
                 raise RuntimeError(str(event.get("error") or "翻译引擎出错"))
 
-    asyncio.run(run())
+    try:
+        asyncio.run(run())
+    finally:
+        if translator.context and translator.context.path:
+            translator.context.path.unlink(missing_ok=True)
     if result is None or not result.dual_pdf_path:
         raise RuntimeError("翻译引擎没有生成双语 PDF。")
     final = output_dir / job["name"]
@@ -525,6 +552,7 @@ def translate(job: dict, key: str) -> None:
     if job.get("source_pages"):
         report["untranslated_pages"] = [numbers[i-1] for i in report["untranslated_pages"]]
     emit("done", dual=str(final), mono=mono, seconds=round(time.time() - started), model=translator.display,
+         context=dict(translator.context.stats) if translator.context else None,
          labels_restored=True,
          layout=dict(layout.counts), layout_model=MODEL,
          usage=translator.usage, paragraphs={"total": stats.total, "ok": stats.ok, "fallback": stats.fallback},

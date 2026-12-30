@@ -225,6 +225,7 @@ class Summarizer(threading.Thread):
         self.stopping = threading.Event()
         # One dispatcher owns the Zotero client, publishing and index. Only model work runs in parallel.
         self.readings: dict[str, Reading] = {}
+        self.low_price_only = settings.get("deepseek_offpeak", False)
         self._lock = threading.RLock()
 
     def command(self, action: str, data=None):
@@ -358,7 +359,10 @@ class Summarizer(threading.Thread):
         """Reserve a distinct paper or advance a saved card, even when all read slots are busy."""
         if self.stopping.is_set():
             return False
+        from . import offpeak
         limit = 1 if self.settings.get("summary_agent") else summary_limit(self.settings.get("summary_concurrency"))
+        if offpeak.blocked(self.low_price_only) and offpeak.applies(self.settings, "summary"):
+            limit = 0  # Local publishing and exports must still complete.
         with self._lock:
             job = self.store.next_task("summaries", exclude=self.readings, allow_queued=len(self.readings) < limit)
             if not job:
