@@ -1269,7 +1269,8 @@ class CheckboxTests(unittest.TestCase):
         box.ready = ("test asset", "test path")
         box.deferred = "idle"
         with mock.patch.object(w, "quit_app") as quit_app:
-            for worker, field, value in ((w,"_watching",True), (w.researcher,"running","review"),
+            for worker, field, value in ((w,"_watching",True), (w.engine,"manual",{"retry"}),
+                                         (w.engine,"uploads",{"pdf": object()}), (w.researcher,"running","review"),
                                          (w.translator,"process",object()), (w.summarizer,"readings",{"key": Reading({})})):
                 with mock.patch.object(worker, field, value):
                     self.assertTrue(updates.busy(w))
@@ -1279,6 +1280,68 @@ class CheckboxTests(unittest.TestCase):
                 box.when_idle()
                 quit_app.assert_called_once()
                 self.assertEqual(box.pending_install, box.ready)
+        box.pending_install = None
+
+    def test_install_with_failed_conversions_and_removed_summaries(self):
+        from zotero_mineru import updates
+        w = self.window
+        box = w.updates
+        self.wait(lambda: not updates.busy(w))
+        store = w.store
+        store.enqueue({"key": "FAILED01", "title": "Failed PDF"}, {})
+        store.update("FAILED01", stage="failed", resume_stage="upload", error="parse failed")
+        with store.lock:
+            store.enqueue_summary("REMOVED1", "Old card")
+            store.update_summary("REMOVED1", stage="done", result_key="CARD0001")
+            self.assertTrue(store.mark_card_removed("REMOVED1", "CARD0001", time.time() + 1))
+        box.ready = ("asset", "target")
+        with mock.patch("zotero_mineru.update_ui.QMessageBox") as dialog, \
+                mock.patch.object(w, "quit_app") as quit_app:
+            prompt = dialog.return_value
+            now = object()
+            prompt.addButton.side_effect = [now, object(), object()]
+            prompt.clickedButton.return_value = now
+            box.install()
+            self.assertEqual(prompt.addButton.call_args_list[0].args[0], "退出并安装")
+            self.assertNotIn("任务结束后", prompt.setText.call_args.args[0])
+            box.when_idle()
+            quit_app.assert_called_once()
+            box.shutdown()
+            self.assertEqual(box.pending_install, box.ready)
+        box.pending_install = None
+        self.assertEqual(store.summaries()["REMOVED1"]["stage"], "removed")
+        self.assertEqual(store.job("FAILED01")["error"], "parse failed")
+        store.set_selected("FAILED01", True)
+        self.assertEqual(store.retry_failed("jobs", ["FAILED01"]), {"FAILED01"})
+        self.assertEqual(store.job("FAILED01")["stage"], "upload")
+
+    def test_install_waits_for_live_queue_even_with_history(self):
+        from zotero_mineru import updates
+        w = self.window
+        box = w.updates
+        self.wait(lambda: not updates.busy(w))
+        store = w.store
+        box.ready = ("asset", "target")
+        box.deferred = "idle"
+        with mock.patch.object(w, "quit_app") as quit_app:
+            with store.lock:
+                store.enqueue_summary("REVIEW01", "Manual review")
+                store.update_summary("REVIEW01", stage="review")
+            self.assertFalse(updates.busy(w))
+            for enqueue, update in ((store.enqueue_summary, store.update_summary),
+                                    (store.enqueue_translation, store.update_translation)):
+                with store.lock:
+                    enqueue("PENDING1", "Waiting")
+                    update("PENDING1", next_try=time.time() + 3600)
+                for stage in ("queued", "attach", "export"):
+                    update("PENDING1", stage=stage)
+                    self.assertTrue(updates.busy(w))
+                    box.when_idle()
+                    quit_app.assert_not_called()
+                update("PENDING1", stage="failed", resume_stage="attach")
+            box.when_idle()
+            quit_app.assert_called_once()
+            self.assertEqual(box.pending_install, box.ready)
         box.pending_install = None
 
     def test_check_download_and_ask(self):

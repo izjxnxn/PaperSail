@@ -723,6 +723,14 @@ class EngineFlowTests(unittest.TestCase):
         h.drain()
         job = h.store.job("PARENT01")
         self.assertEqual((job["stage"], job["resume_stage"]), ("failed", "upload"))
+        self.assertFalse(h.engine.watching)
+        self.assertFalse(h.engine.manual)
+        h.engine.handle("retry", ("jobs", ["PARENT01"]))
+        self.assertIn("PARENT01", h.engine.manual)
+        h.drain()
+        self.assertEqual(h.store.job("PARENT01")["stage"], "failed")
+        self.assertFalse(h.engine.manual)
+        self.assertFalse(h.engine.uploads)
         h.state["cloud_failure"] = False
         h.state["token"] = "other"
         h.engine.handle("retry", ("jobs", ["PARENT01"]))

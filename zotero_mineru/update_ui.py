@@ -334,16 +334,18 @@ class UpdateBox(SettingsGroup):
             return
         message = QMessageBox(self)
         message.setWindowTitle("安装文舟更新")
-        message.setText("当前任务结束后可打开安装向导。软件将先退出，保留配置和任务历史。")
+        busy = updates.busy(self.owner)
+        message.setText("仍有任务在运行或排队。任务结束后，文舟将退出并打开安装向导，保留配置和任务历史。"
+                        if busy else "文舟将退出并打开安装向导，保留配置和任务历史。")
         message.setInformativeText("已核对 GitHub 发布文件的 SHA-256，未验证发布者数字签名。请确认来源可信。")
-        now = message.addButton("任务结束后安装" if updates.busy(self.owner) else "退出并安装",
+        now = message.addButton("任务结束后安装" if busy else "退出并安装",
                                 QMessageBox.ButtonRole.AcceptRole)
         later = message.addButton("下次退出时安装", QMessageBox.ButtonRole.ActionRole)
         message.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
         message.exec()
         if message.clickedButton() is now:
             self.deferred = "idle"
-            self.status.setText("等待任务结束后打开安装向导。")
+            self.status.setText("等待任务结束后打开安装向导。" if updates.busy(self.owner) else "准备退出并打开安装向导。")
             self.timer.start()
         elif message.clickedButton() is later:
             self.deferred = "exit"

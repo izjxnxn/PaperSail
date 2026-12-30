@@ -10,6 +10,8 @@ from pathlib import Path
 
 ACTIVE = ("queued", "upload", "parsing", "download", "build", "attach", "export")
 CLOUD = ("upload", "parsing")
+# Only these summary/translation stages can be picked up by a worker.
+TASK_STAGES_SQL = "('queued','attach','export')"
 STATES = {
     "queued": "排队中", "upload": "上传 PDF", "parsing": "云端解析",
     "download": "下载结果", "build": "生成 Markdown", "attach": "添加到 Zotero",
@@ -122,10 +124,20 @@ class Store:
                     result[row["key"]] = entry
         return result
 
+    def has_pending_tasks(self, *tables: str) -> bool:
+        """Include delayed retries and off-peak work, but not history or manual review."""
+        with self.lock:
+            for table in tables:
+                if table not in ("summaries", "translations"):
+                    raise ValueError(table)
+                if self.db.execute(f"SELECT 1 FROM {table} WHERE stage IN {TASK_STAGES_SQL} LIMIT 1").fetchone():
+                    return True
+        return False
+
     def next_task(self, table: str, *, exclude=(), allow_queued=True) -> dict | None:
         if table not in ("summaries", "translations"):
             raise ValueError(table)
-        stages = "('queued','attach','export')" if allow_queued else "('attach','export')"
+        stages = TASK_STAGES_SQL if allow_queued else "('attach','export')"
         skip = " AND key NOT IN (" + ",".join("?" for _ in exclude) + ")" if exclude else ""
         with self.lock:
             row = self.db.execute(f"SELECT * FROM {table} WHERE stage IN {stages} AND next_try<=?{skip} "

@@ -1327,8 +1327,7 @@ class Window(QMainWindow):
         def busy():
             if self.translator.process or not self.translator.commands.empty():
                 return True
-            with self.store.lock:
-                return self.store.db.execute("SELECT 1 FROM translations WHERE stage NOT IN ('done','failed') LIMIT 1").fetchone() is not None
+            return self.store.has_pending_tasks("translations")
         if busy():
             self.statusBar().showMessage("请等待翻译任务完成后再切换引擎。", 10000)
             return

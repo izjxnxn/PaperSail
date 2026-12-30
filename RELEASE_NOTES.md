@@ -1,10 +1,14 @@
-# 文舟 PaperSail 4.0.7
+# 文舟 PaperSail 4.0.11
 
-[Windows 安装版](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.7/PaperSail-4.0.7-Setup-x64.exe) · [完整便携版](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.7/PaperSail-4.0.7-Portable-x64.zip) · [Zotero 插件](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.7/mineru-zotero-bridge.xpi) · [SHA-256 校验文件](https://github.com/izjxnxn/PaperSail/releases/download/v4.0.7/SHA256SUMS.txt)
+## 4.0.11 升级修复
+
+旧版会把已移除的总结和等待人工核对的草稿当成后台任务，导致安装一直等待。现在，只有历史记录时会显示“退出并安装”。失败任务保留错误信息和重试进度，仍可手动重试。排队、自动重试、上传和写回中的工作继续受到保护。
+
+如果旧版无法自动升级，请确认没有在办或排队任务，从托盘退出文舟，再运行 `PaperSail-4.0.11-Setup-x64.exe`。无需清空历史记录。
 
 **升级前请等待在办任务结束。完全退出后再打开文舟，会取消上次仍在排队的总结和翻译。** 这也适用于等待低价时段的任务。请按需重新提交。已完成的附件保留。
 
-## 相比 4.0.1 的主要变化
+## 从 4.0.1 升级时还包括以下变化
 
 - **精简双语总结**。首段交代研究对象、方法和主要发现，正文保留模型假设、关键数据、对照和适用范围。已有总结会跳过。模型可能误写公式或数值，引用前请核对原文。
 - **翻译参考相邻正文**。通过模型 API 生成双语 PDF 时，默认参考前后各至多两段原文，沿用并发设置。可在翻译设置中关闭。

@@ -191,14 +191,12 @@ def launch(asset: Asset, path: Path):
 
 
 def busy(window):
-    if window._watching or window.engine.watching or window.engine.manual or window.summarizer.reading \
+    if window._watching or window.engine.watching or window.engine.manual or window.engine.uploads \
+            or window.summarizer.reading \
             or window.researcher.running or window._research.get("running") or window.translator.process \
             or (window._engine_installer and window._engine_installer.is_alive()):
         return True
     if any(not worker.commands.empty() for worker in
            (window.engine, window.summarizer, window.translator, window.researcher)):
         return True
-    with window.store.lock:
-        return any(window.store.db.execute(
-            f"SELECT 1 FROM {table} WHERE stage NOT IN ('done','failed') LIMIT 1").fetchone()
-            for table in ("summaries", "translations"))
+    return window.store.has_pending_tasks("summaries", "translations")
