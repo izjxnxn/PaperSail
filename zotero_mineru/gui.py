@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import __version__, updates
+from . import __version__, qwen, siliconflow, updates
 from .update_ui import UpdateBox
 from .clients import ServiceError, ZoteroClient, file_url_to_path
 from .config import BRIDGE_TRANSLATION_PROTOCOL, MAX_SUMMARY_CONCURRENCY, Config, mineru_limit, summary_limit
@@ -32,8 +32,8 @@ from .paper_model import (CHILD_ROLE, HEADERS, PAPER_ROLE, PROGRESS_ROLE, SUMMAR
                           PaperModel, translation_percent)
 from .design import (NAME, CollectionTitle, ItemTree, PaperDelegate, PaperTable, SailMark, SettingsGroup, SettingsPage, Switch,
                      app_icon, apply_theme, button, color, icon, label, panel, search_box)
-from .llm import (PROVIDERS, ARK_EFFORTS, DEEPSEEK_EFFORTS, KIMI_EFFORTS, TRANSLATE_EFFORTS,
-                  kimi_flash, membership_summary, translation_effort_key)
+from .llm import (PROVIDERS, ARK_EFFORTS, DEEPSEEK_EFFORTS, DEEPSEEK_MAX_OUTPUT, KIMI_EFFORTS, TRANSLATE_EFFORTS,
+                  kimi_flash, membership_summary, model_effort_key, translation_effort_key)
 from .agent_discovery import spec
 from .agent_ui import AgentPanel, TaskModels, task_choice
 from .markdown import page_count
@@ -73,6 +73,17 @@ def ark_choice():
     box.setToolTip("服务默认不指定思考模式。关闭思考会发送 thinking.type=disabled。"
                    "其他档位按模型支持的 reasoning_effort 生效，部分模型会映射到相近档位。")
     return box
+
+
+def model_choices():
+    boxes = {}
+    for group, options in {**qwen.EFFORTS, **siliconflow.EFFORTS}.items():
+        box = ChoiceBox()
+        for key, name in options.items():
+            box.addItem(name if key in ("", "none", "enabled") else f"{name} · {key}", key)
+        box.setToolTip("仅显示当前模型可用的思考档位。“服务默认”由服务商决定，思考可能增加用量。")
+        boxes[group] = box
+    return boxes
 
 
 def kimi_choice(service):
@@ -701,6 +712,9 @@ class Window(QMainWindow):
         form.addRow("DeepSeek 推理强度", self.research_effort)
         self.research_ark = ark_choice()
         form.addRow("方舟综述推理强度", self.research_ark)
+        self.research_modes = model_choices()
+        for box in self.research_modes.values():
+            form.addRow("综述思考模式", box)
         self.research_effort_form = form
         key_hint = QLabel("API Key 和接口地址使用“设置 → AI 论文总结”中该服务商的配置。综述需要读入大量资料，建议选用上下文较长的模型。")
         key_hint.setObjectName("muted")
@@ -766,11 +780,17 @@ class Window(QMainWindow):
         form.addRow(hint)
         return group
 
+    def _model_list(self, provider):
+        return self._fetched_models.get(provider, PROVIDERS.get(provider, ("", "", "", []))[3])
+
     def _research_provider_changed(self, *_):
         provider = self.research_provider.currentData() or self.llm_provider.currentData()
         current = self.research_model.currentText()
+        if provider in ("qianwen", "siliconflow") or getattr(self, "_research_current", None) in ("qianwen", "siliconflow"):
+            current = ""
+        self._research_current = provider
         self.research_model.clear()
-        self.research_model.addItems(PROVIDERS.get(provider, ("", "", "", []))[3])
+        self.research_model.addItems(self._model_list(provider))
         self.research_model.setCurrentText(current if self.research_provider.currentData() else "")
 
     def _settings_tab(self):
@@ -1013,6 +1033,7 @@ class Window(QMainWindow):
         self.work_summary_auto.clicked.connect(self._save_work_summary_auto)
         self.price_summary, self.price_summary_info = self._price_controls(form)
         self._llm_current = None
+        self._fetched_models = {}
         self.llm_provider = ChoiceBox()
         for key, (label, *_rest) in PROVIDERS.items():
             self.llm_provider.addItem(label, key)
@@ -1054,6 +1075,13 @@ class Window(QMainWindow):
         form.addRow(ark_hint)
         self.summary_ark = ark_choice()
         form.addRow("方舟总结推理强度", self.summary_ark)
+        model_hint = QLabel()
+        model_hint.setObjectName("muted")
+        model_hint.setWordWrap(True)
+        form.addRow(model_hint)
+        self.summary_modes = model_choices()
+        for box in self.summary_modes.values():
+            form.addRow("总结思考模式", box)
         self.summary_effort = deepseek_choice()
         form.addRow("DeepSeek 推理强度", self.summary_effort)
         self.summary_kimi = {service: kimi_choice(service) for service in KIMI_EFFORTS}
@@ -1071,6 +1099,23 @@ class Window(QMainWindow):
             ark = api == "ark" and not self.summary_agent.currentData()
             form.setRowVisible(ark_hint, ark)
             form.setRowVisible(self.summary_ark, ark)
+            fetch.setVisible(api != "qianwen")
+            active = api in ("qianwen", "siliconflow") and not self.summary_agent.currentData()
+            model = self.llm_model.currentText().strip()
+            info = qwen.profile(api, model)
+            form.setRowVisible(model_hint, active)
+            if active:
+                hint = ("使用北京区工作空间的按量付费 API Key。可选择文本模型或填写已开通的模型 ID。"
+                        if api == "qianwen" else "填写硅基流动 API Key 后可获取文本对话模型。"
+                        "手填时请保留厂商名称和原有的 Pro/ 前缀。")
+                if (info and not info.vision) or (api == "siliconflow" and model in siliconflow.TEXT_ONLY):
+                    hint += "该模型只读文字，请关闭看图。"
+                if info and info.group == "qwen_thinking":
+                    hint += "该模型始终开启思考。"
+                model_hint.setText(hint)
+            effort_group = model_effort_key(api, model) if active else ""
+            for group, box in self.summary_modes.items():
+                form.setRowVisible(box, group == effort_group)
             service = kimi_flash(api, self.llm_model.currentText()) if not self.summary_agent.currentData() else ""
             for name, box in self.summary_kimi.items():
                 form.setRowVisible(box, service == name)
@@ -1079,6 +1124,12 @@ class Window(QMainWindow):
             research = self.research_provider.currentData() or api
             self.research_effort_form.setRowVisible(self.research_effort, research=="deepseek")
             self.research_effort_form.setRowVisible(self.research_ark, research == "ark")
+            model = self.research_model.currentText().strip() if self.research_provider.currentData() else ""
+            if not model:
+                model = self.llm_model.currentText() if research == api else self.config.data["llm_models"].get(research, "")
+            effort_group = model_effort_key(research, model)
+            for group, box in self.research_modes.items():
+                self.research_effort_form.setRowVisible(box, group == effort_group)
         self.summary_concurrency = NumberBox()
         self.summary_concurrency.setRange(1, MAX_SUMMARY_CONCURRENCY)
         self.summary_concurrency.setSuffix(" 篇")
@@ -1098,11 +1149,12 @@ class Window(QMainWindow):
         self.budget.setToolTip("正文超过上下文或图片较多时，按段阅读、核对后合并。")
         form.addRow("单次输入上限", self.budget)
         self.max_output = NumberBox()
-        self.max_output.setRange(0, 262144)
+        self.max_output.setRange(0, DEEPSEEK_MAX_OUTPUT)
         self.max_output.setSingleStep(4096)
         self.max_output.setSuffix(" tokens")
-        self.max_output.setSpecialValueText("自动（不限制，按模型上限）")
-        self.max_output.setToolTip("默认不限制；按模型自身的输出上限请求，思考型模型额度不够时自动加大")
+        self.max_output.setSpecialValueText("自动（按模型调整）")
+        self.max_output.setToolTip("DeepSeek 官方接口单次最多 393216 tokens，包含思考和正文。"
+                                   "输入和输出合计还受上下文长度限制。不同模型的上限不同。")
         form.addRow("最大输出", self.max_output)
         self.part_tokens = NumberBox()
         self.part_tokens.setRange(4000, 500000)
@@ -1153,6 +1205,7 @@ class Window(QMainWindow):
         self.llm_provider.currentIndexChanged.connect(show_efforts)
         self.llm_model.currentTextChanged.connect(show_efforts)
         self.research_provider.currentIndexChanged.connect(show_efforts)
+        self.research_model.currentTextChanged.connect(show_efforts)
         self.summary_agent.currentIndexChanged.connect(show_efforts)
         show_efforts()
         self.summary_agent.currentIndexChanged.connect(update_mode)
@@ -1190,7 +1243,7 @@ class Window(QMainWindow):
         model_row.addWidget(self.translate_model, 1)
         form.addRow("大模型", model_row)
         self.translate_effort = deepseek_choice()
-        self.translate_efforts = {"deepseek": self.translate_effort, "ark": ark_choice(),
+        self.translate_efforts = {"deepseek": self.translate_effort, "ark": ark_choice(), **model_choices(),
                                   **{service: kimi_choice(service) for service in KIMI_EFFORTS}}
         for box in self.translate_efforts.values():
             form.addRow("翻译推理强度", box)
@@ -1206,10 +1259,10 @@ class Window(QMainWindow):
         key_hint.setObjectName("muted")
         key_hint.setWordWrap(True)
         form.addRow(key_hint)
-        ark_hint = QLabel("方舟双语 PDF 需要 BabelDocWorker 2.10.4 或更高版本。可在“关于与更新”中启用随包引擎。")
-        ark_hint.setObjectName("muted")
-        ark_hint.setWordWrap(True)
-        form.addRow(ark_hint)
+        engine_hint = QLabel()
+        engine_hint.setObjectName("muted")
+        engine_hint.setWordWrap(True)
+        form.addRow(engine_hint)
         member_hint = QLabel("Kimi Code 使用会员密钥。手动批量提交后逐篇翻译，下方请求数控制单篇内部并发。"
                              "会员额度和并发限制由 Kimi 决定，限额后不会改用付费接口。")
         member_hint.setObjectName("muted")
@@ -1238,7 +1291,13 @@ class Window(QMainWindow):
                 model = (self.llm_model.currentText() if provider == self.llm_provider.currentData()
                          else self.config.data["llm_models"].get(provider, ""))
             active = translation_effort_key(provider, model)
-            form.setRowVisible(ark_hint, not local and active == "ark")
+            engines = {"ark": ("方舟", "2.10.4"), "qianwen": ("千问北京区", "2.10.5"),
+                       "siliconflow": ("硅基流动", "2.10.5")}
+            form.setRowVisible(engine_hint, not local and provider in engines)
+            if provider in engines:
+                name, version = engines[provider]
+                engine_hint.setText(f"{name}双语 PDF 需要 BabelDocWorker {version} 或更高版本。"
+                                    "可在“关于与更新”中启用随包引擎。")
             form.setRowVisible(member_hint, not local and active == "kimi_code")
             for key, box in self.translate_efforts.items():
                 form.setRowVisible(box, not local and active == key)
@@ -1300,7 +1359,7 @@ class Window(QMainWindow):
     def _translate_provider_changed(self, *_):
         provider = self.translate_provider.currentData() or self.llm_provider.currentData()
         self.translate_model.clear()
-        self.translate_model.addItems(PROVIDERS.get(provider, ("", "", "", []))[3])
+        self.translate_model.addItems(self._model_list(provider))
         self.translate_model.setCurrentText("")
 
     def edit_glossary(self):
@@ -1474,7 +1533,8 @@ class Window(QMainWindow):
 
     def _show_llm(self, provider):
         self._llm_current = provider
-        label, _protocol, base, models = PROVIDERS[provider]
+        label, _protocol, base, _models = PROVIDERS[provider]
+        models = self._model_list(provider)
         self.llm_base.setText(self.config.data["llm_bases"].get(provider) or base)
         self.llm_model.clear()
         self.llm_model.addItems(models)
@@ -1538,6 +1598,15 @@ class Window(QMainWindow):
             images += "推理强度为"+self.summary_effort.currentText()+"。"
         elif self.llm_provider.currentData() == "ark":
             images += "总结推理强度为" + self.summary_ark.currentText() + "。"
+        elif self.llm_provider.currentData() in ("qianwen", "siliconflow"):
+            provider = self.llm_provider.currentData()
+            model = self.llm_model.currentText().strip()
+            info = qwen.profile(provider, model)
+            if group := model_effort_key(provider, model):
+                images += "总结思考模式为" + self.summary_modes[group].currentText() + "。"
+            if self.summary_vision.isChecked() and ((info and not info.vision) or (
+                    provider == "siliconflow" and model in siliconflow.TEXT_ONLY)):
+                images += "该模型只支持文本，请先关闭看图。"
         elif service := kimi_flash(self.llm_provider.currentData(), self.llm_model.currentText()):
             images += "总结推理强度为" + self.summary_kimi[service].currentText() + "。"
             if service == "kimi_code":
@@ -1679,6 +1748,8 @@ class Window(QMainWindow):
             control.setCurrentIndex(max(0,control.findData(d[task+"_deepseek_effort"])))
             ark = getattr(self, task + "_ark")
             ark.setCurrentIndex(max(0, ark.findData(d[task + "_ark_effort"])))
+            for group, box in getattr(self, task + "_modes").items():
+                box.setCurrentIndex(max(0, box.findData(d[f"{task}_{group}_effort"])))
         for service, box in self.summary_kimi.items():
             value = d[f"summary_{service}_effort"]
             box.setCurrentIndex(box.findData(value if value in KIMI_EFFORTS[service] else "high"))
@@ -1795,6 +1866,8 @@ class Window(QMainWindow):
                 "summary_deepseek_effort": self.summary_effort.currentData(),
                 "summary_ark_effort": self.summary_ark.currentData(),
                 "research_ark_effort": self.research_ark.currentData(),
+                **{f"{task}_{group}_effort": box.currentData() for task in ("summary", "research")
+                   for group, box in getattr(self, task + "_modes").items()},
                 **{f"summary_{key}_effort": box.currentData() for key, box in self.summary_kimi.items()},
                 "research_deepseek_effort": self.research_effort.currentData(),
                 "summary_part_tokens": self.part_tokens.value(),
@@ -3058,10 +3131,15 @@ class Window(QMainWindow):
             self.settings_message.setText(str(data))
             self.statusBar().showMessage(str(data), 20000)
         elif kind == "llm_models":
-            current = self.llm_model.currentText()
-            self.llm_model.clear()
-            self.llm_model.addItems(data)
-            self.llm_model.setCurrentText(current)
+            provider, models = data
+            self._fetched_models[provider] = models
+            for task in ("llm", "translate", "research"):
+                if getattr(self, task + "_provider").currentData() == provider:
+                    box = getattr(self, task + "_model")
+                    current = box.currentText()
+                    box.clear()
+                    box.addItems(models)
+                    box.setCurrentText(current)
         elif kind == "research":
             self._research = data
             self.refresh_research_table()

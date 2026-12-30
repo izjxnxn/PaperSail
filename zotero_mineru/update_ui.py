@@ -127,7 +127,7 @@ class UpdateBox(SettingsGroup):
             self.engine_stop.hide()
             return
         managed = not os.environ.get("MINERU_ZOTERO_TRANSLATOR")
-        layout = {"2.10.4": "PP-DocLayoutV4", "2.10.3": "PP-DocLayoutV4", "2.10.2": "PP-DocLayoutV4",
+        layout = {"2.10.5": "PP-DocLayoutV4", "2.10.4": "PP-DocLayoutV4", "2.10.3": "PP-DocLayoutV4", "2.10.2": "PP-DocLayoutV4",
                   "2.10.1": "PP-DocLayoutV4", "2.10.0": "PP-DocLayoutV4",
                   "2.9.2": "DocLayout-YOLO", "2.9.1": "DocLayout-YOLO"}.get(ver)
         self.engine_info.setText(("BabelDocWorker " + ver + "   ·   BabelDOC " + engines.babel_version(home, ver)

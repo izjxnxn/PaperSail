@@ -9,6 +9,8 @@ import os
 import secrets
 from pathlib import Path
 
+from . import qwen, siliconflow
+
 BRIDGE_PROTOCOL = 5  # what the bundled plugin (2.3) speaks
 BRIDGE_TRASH_PROTOCOL = 4  # plugin 2.2: moving attachments/notes to the trash
 BRIDGE_TRANSLATION_PROTOCOL = 5  # plugin 2.3: bilingual PDF attachments
@@ -80,6 +82,10 @@ DEFAULTS = {
     "summary_deepseek_effort": "high", "revision_deepseek_effort": "high", "research_deepseek_effort": "",
     "summary_moonshot_effort": "high", "translate_moonshot_effort": "low",
     "summary_ark_effort": "", "translate_ark_effort": "", "research_ark_effort": "",
+    **{f"{task}_{key}_effort": qwen.translation_default(key) if task == "translate" else ""
+       for key in qwen.EFFORTS for task in ("summary", "research", "translate")},
+    **{f"{task}_{key}_effort": "none" if task == "translate" else ""
+       for key in siliconflow.EFFORTS for task in ("summary", "research", "translate")},
     "summary_kimi_code_effort": "high", "translate_kimi_code_effort": "low",
     "summary_aliases": "",
     "summary_agent": "", "translate_agent": "", "agent_paths": {}, "agent_models": {}, "agent_efforts": {},

@@ -36,7 +36,7 @@ else:
 sys.modules["pymupdf.layout"] = None
 
 PROMPT_VERSION = "zmt-292"
-WORKER_VERSION = "2.10.4"
+WORKER_VERSION = "2.10.5"
 STAGES = {  # BabelDOC stage names → what the user sees
     "Parse PDF and Create Intermediate Representation": "解析 PDF", "DetectScannedFile": "检查是否扫描版",
     "Parse Page Layout": "识别版面", "Parse Paragraphs": "识别段落", "Parse Formulas and Styles": "识别公式与样式",
@@ -47,7 +47,7 @@ STAGES = {  # BabelDOC stage names → what the user sees
 # Existing optional switches for services without an explicit effort selector.
 THINKING_OFF = {
     "zhipu": {"thinking": {"type": "disabled"}},
-    "qwen": {"enable_thinking": False}, "siliconflow": {"enable_thinking": False},
+    "qwen": {"enable_thinking": False},
 }
 LANGUAGES = {"zh": "Simplified Chinese (简体中文)"}
 ERRORS = {  # BabelDOC exceptions → messages for the user; none of them improves by retrying
@@ -110,6 +110,9 @@ def make_translator(job: dict, key: str):
             super().__init__(job["lang_in"], job["lang_out"], ignore_cache=False)
             self.add_cache_impact_parameters("model", f"{job['provider']}|{job['model']}")
             self.add_cache_impact_parameters("effort", translation_effort(job, job["provider"], job["model"]))
+            if job["provider"] == "siliconflow":
+                # Older workers unconditionally tried enable_thinking=false, even for service default.
+                self.add_cache_impact_parameters("siliconflow_mode", "explicit-v1")
             self.review = SegmentReview(job.get("divisions", []))
             self.context = None
             if job.get("context"):

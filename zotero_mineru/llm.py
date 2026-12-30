@@ -6,12 +6,14 @@ Truncation, reasoning-tag and parameter handling follow zotero-AI-Butler's provi
 """
 from __future__ import annotations
 
+import json
 import re
 import time
 from urllib.parse import urlsplit
 
 import requests
 
+from . import qwen, siliconflow
 from .clients import ServiceError, safe_message
 
 # key: (label, protocol, default base URL, suggested models — the first is the default)
@@ -19,6 +21,7 @@ PROVIDERS = {
     "deepseek": ("DeepSeek（深度求索）", "openai", "https://api.deepseek.com", ["deepseek-flash", "deepseek-v4-pro"]),
     "ark": ("火山方舟（豆包）", "openai", "https://ark.cn-beijing.volces.com/api/v3",
             ["doubao-seed-2-2-turbo-261215", "doubao-seed-2-1-pro-260915", "doubao-seed-2-1-lite-260915"]),
+    "qianwen": ("千问 AI 平台（北京·按量付费）", "openai", qwen.BEIJING, list(qwen.MODELS)),
     "qwen": ("通义千问（阿里云百炼）", "openai", "https://dashscope.aliyuncs.com/compatible-mode/v1",
              ["qwen-plus", "qwen3-max", "qwen-flash", "qwen-long", "qwen3-vl-plus", "qwen-vl-max"]),
     "mimo": ("小米 MiMo", "openai", "https://api.xiaomimimo.com/v1", ["mimo-v2.5", "mimo-v2.5-pro", "mimo-v2-flash"]),
@@ -31,8 +34,7 @@ PROVIDERS = {
                  ["kimi-k3.2-flash", "kimi-k2-turbo-preview", "kimi-latest"]),
     "kimi_code": ("Kimi Code（会员套餐）", "openai", "https://api.kimi.com/coding/v1", ["k3.2-flash"]),
     "zhipu": ("智谱 GLM", "openai", "https://open.bigmodel.cn/api/paas/v4", ["glm-4.6", "glm-4.5-air", "glm-4.5v"]),
-    "siliconflow": ("硅基流动 SiliconFlow", "openai", "https://api.siliconflow.cn/v1",
-                    ["deepseek-ai/DeepSeek-V3.2", "Qwen/Qwen3-235B-A22B-Instruct-2507"]),
+    "siliconflow": ("硅基流动 SiliconFlow", "openai", siliconflow.BASE, siliconflow.MODELS),
     "openrouter": ("OpenRouter", "openai", "https://openrouter.ai/api/v1", ["anthropic/claude-sonnet-5-5", "openai/gpt-5.6"]),
     "ollama": ("Ollama（本机模型）", "openai", "http://127.0.0.1:11434/v1", ["qwen3:14b", "llama3.1:8b"]),
     "custom": ("其他 OpenAI 兼容接口", "openai", "", []),
@@ -76,6 +78,7 @@ def _context_room(message: str) -> int | None:
     return None
 
 
+DEEPSEEK_MAX_OUTPUT = 393216
 DEEPSEEK_EFFORTS = {"": "服务默认", "none": "关闭思考", "low": "低", "high": "高", "max": "最高"}
 CHAT_EFFORTS = {"": "服务默认", "none": "关闭思考", "minimal": "最低", "low": "低",
                 "medium": "中", "high": "高", "xhigh": "特高", "max": "最高"}
@@ -85,7 +88,7 @@ KIMI_EFFORTS = {
 }
 ARK_EFFORTS = {k: CHAT_EFFORTS[k] for k in ("", "none", "low", "medium", "high", "xhigh", "max")}
 TRANSLATE_EFFORTS = {"deepseek": DEEPSEEK_EFFORTS, "ark": ARK_EFFORTS, "openai": CHAT_EFFORTS, "custom": CHAT_EFFORTS,
-                     **KIMI_EFFORTS}
+                     **KIMI_EFFORTS, **qwen.EFFORTS, **siliconflow.EFFORTS}
 
 
 def kimi_flash(provider, model):
@@ -103,7 +106,13 @@ def membership_summary(settings):
         provider, settings.get("llm_models", {}).get(provider)) == "kimi_code"
 
 
+def model_effort_key(provider, model):
+    return siliconflow.group(model) if provider == "siliconflow" else qwen.group(provider, model)
+
+
 def translation_effort_key(provider, model):
+    if provider in ("qianwen", "siliconflow"):
+        return model_effort_key(provider, model)
     if service := kimi_flash(provider, model):
         return service
     return provider if provider not in KIMI_EFFORTS and provider in TRANSLATE_EFFORTS else ""
@@ -114,6 +123,10 @@ def translation_effort(settings, provider, model=""):
     if not key:
         return ""
     default = "low" if key in KIMI_EFFORTS else ("none" if key == "deepseek" else "")
+    if key in qwen.EFFORTS:
+        default = qwen.translation_default(key)
+    elif key in siliconflow.EFFORTS:
+        default = "none"
     value = settings.get(f"translate_{key}_effort", default)
     if value not in TRANSLATE_EFFORTS[key]:
         raise ServiceError("翻译推理强度无效，请重新选择。")
@@ -129,6 +142,11 @@ def translation_client(settings, provider, key, model, base, *, timeout=600):
 
 def effort_args(settings, provider, task="summary"):
     """Resolve task-specific parameters without borrowing the translation choice."""
+    if provider in ("qianwen", "siliconflow"):
+        model = settings.get("research_model") if task == "research" else ""
+        group = model_effort_key(provider, model or settings.get("llm_models", {}).get(provider))
+        value = settings.get(f"{task}_{group}_effort", "") if group else ""
+        return {"reasoning_effort": value} if value else {}
     if provider == "ark":
         value = settings.get(f"{task}_ark_effort", "")
         return {"reasoning_effort": value} if value else {}
@@ -163,8 +181,20 @@ class LLMClient:
         if self.kimi_flash:
             self.model = PROVIDERS[self.kimi_flash][3][0]
         self.base = (base or default_base).strip().rstrip("/")
-        if provider == "ark":
+        self.qwen = qwen.profile(provider, self.model)
+        if provider in ("ark", "qianwen", "deepseek", "siliconflow"):
             self.base = self.base.removesuffix("/chat/completions")
+        self.deepseek_api = provider == "deepseek" and self.base in (default_base, default_base + "/v1")
+        self.model_effort = model_effort_key(provider, self.model)
+        if provider in ("qianwen", "siliconflow") and self.reasoning_effort and (
+                self.reasoning_effort not in TRANSLATE_EFFORTS.get(self.model_effort, {})):
+            raise ServiceError(f"{self.label} 当前模型不支持所选思考档位，请重新选择。")
+        if provider == "qianwen":
+            if self.base == qwen.BEIJING and self.key.startswith("sk-sp-"):
+                raise ServiceError("请使用千问北京区按量付费 API Key，不能使用 Token Plan 订阅密钥。", auth=True)
+            if self.model.startswith("qwen-mt-"):
+                raise ServiceError("Qwen-MT 只接受单轮翻译原文。论文任务请使用千问通用文本模型。")
+        if provider == "ark":
             if self.reasoning_effort not in ARK_EFFORTS:
                 raise ServiceError("火山方舟推理强度无效，请重新选择。")
         if provider in KIMI_EFFORTS or self.kimi_flash:
@@ -190,9 +220,9 @@ class LLMClient:
             raise ServiceError("请在设置中填写大模型 API Key。", auth=True)
         self.session = requests.Session()
         # Keep model capability stable for all turns of a paper already in progress.
-        self._text_only = self._cap_key in TEXT_ONLY or (
-            self.provider == "deepseek" and self.model == "deepseek-v4-pro"
-            and self.base in ("https://api.deepseek.com", "https://api.deepseek.com/v1"))
+        self._text_only = self._cap_key in TEXT_ONLY or (self.qwen is not None and not self.qwen.vision) or (
+            self.deepseek_api and self.model == "deepseek-v4-pro") or (
+            provider == "siliconflow" and self.model in siliconflow.TEXT_ONLY)
         self.cancelled = lambda: False
         self.low_price_only = None
         self.requests_sent = 0
@@ -202,7 +232,8 @@ class LLMClient:
         suffix = (" · "+DEEPSEEK_EFFORTS[self.deepseek_effort]+" ("+self.deepseek_effort+")"
                   if self.deepseek_effort else "")
         if self.reasoning_effort:
-            suffix = f" · {CHAT_EFFORTS[self.reasoning_effort]} ({self.reasoning_effort})"
+            labels = TRANSLATE_EFFORTS.get(self.model_effort, CHAT_EFFORTS)
+            suffix = f" · {labels[self.reasoning_effort]} ({self.reasoning_effort})"
         return f"{self.label} · {self.model}"+suffix
 
     def _headers(self) -> dict:
@@ -227,12 +258,46 @@ class LLMClient:
             if not wait_for_window(self.low_price_only, self.cancelled):
                 raise ServiceError("已停止等待 DeepSeek 低价时段。")
         try:
+            if body.get("stream"):
+                with self.session.post(self._url(path), json=body, headers=self._headers(), stream=True,
+                                       timeout=(20, self.timeout)) as response:
+                    return self._stream(response) if response.ok else self._decode(response)
             response = self.session.post(self._url(path), json=body, headers=self._headers(), timeout=(20, self.timeout))
         except requests.Timeout:
             raise ServiceError("大模型响应超时，稍后自动重试。", retryable=True) from None
         except requests.RequestException:
             raise ServiceError("无法连接大模型接口，请检查网络、代理或接口地址。", retryable=True) from None
         return self._decode(response)
+
+    def _stream(self, response) -> dict:
+        """Read Chat Completions SSE through the final usage frame. Keep answer text only."""
+        parts, finish, usage = [], None, {}
+        for line in response.iter_lines():
+            if self.cancelled():
+                raise ServiceError("已停止接收模型回复。")
+            if not line.startswith(b"data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                if finish == "stop" or finish in LENGTH_REASONS:
+                    return {"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish}],
+                            "usage": usage}
+                break
+            try:
+                chunk = json.loads(payload)
+            except ValueError:
+                raise ServiceError("千问流式响应格式错误，未采用不完整的回复。") from None
+            if not isinstance(chunk, dict) or chunk.get("error"):
+                raise ServiceError("千问返回流式错误，未采用不完整的回复。")
+            usage = chunk.get("usage") or usage
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    parts.append(delta["content"])
+                finish = choice.get("finish_reason") or finish
+                if finish == "content_filter":
+                    raise ServiceError("千问内容审核拦截了模型输出，未采用不完整的回复。")
+        raise ServiceError("千问流式响应未正常结束，未采用不完整的回复。")
 
     def _decode(self, response) -> dict:
         try:
@@ -247,6 +312,14 @@ class LLMClient:
         detail = (error.get("message") if isinstance(error, dict) else error) \
             or (data.get("message") if isinstance(data, dict) else "") or response.text[:300]
         detail = safe_message(str(detail), self.key)
+        if self.provider == "siliconflow" and response.status_code in (401, 403, 404):
+            hint = {401: "请核对硅基流动 API Key", 403: "请检查实名认证状态和模型权限",
+                    404: "请核对接口地址和含厂商前缀的完整模型 ID"}[response.status_code]
+            raise ServiceError(f"硅基流动返回 HTTP {response.status_code}，{hint}。{detail}",
+                               auth=response.status_code in (401, 403))
+        if self.provider == "qianwen" and response.status_code in (401, 403, 404):
+            raise ServiceError(f"千问返回 HTTP {response.status_code}，请核对北京区工作空间的 API Key、"
+                               f"模型 ID 和访问权限。{detail}", auth=response.status_code in (401, 403))
         if self.provider == "ark" and response.status_code in (401, 403, 404):
             hint = {401: "请核对方舟 API Key",
                     403: "请检查模型开通状态和 API Key 权限",
@@ -302,7 +375,17 @@ class LLMClient:
         ceiling when the provider reports it (the ceiling is remembered for later calls). `images` are sent with
         the prompt when the model accepts pictures; a model that rejects them is remembered and gets text only.
         """
-        if not max_tokens:
+        if self.qwen:
+            limit = self.qwen.limit(self.reasoning_effort)
+            max_tokens = min(max_tokens or OUTPUT_CAPS.get(self._cap_key, limit), limit)
+        elif self.deepseek_api:
+            initial = 131072 if self.deepseek_effort == "max" else 65536
+            max_tokens = min(max_tokens or OUTPUT_CAPS.get(self._cap_key, initial), DEEPSEEK_MAX_OUTPUT)
+        elif self.provider == "siliconflow" and not max_tokens:
+            # SiliconFlow has no common output ceiling across the /models catalog.
+            # Zero means to omit the optional answer budget and let the endpoint choose.
+            max_tokens = 0
+        elif not max_tokens:
             max_tokens = OUTPUT_CAPS.get(self._cap_key) or (32000 if self.protocol == "anthropic" else 65536)
         images = images if images and self.sees_images else []
         messages = [{"role": "user", "content": self._user_content(user, images)}]
@@ -345,7 +428,8 @@ class LLMClient:
                         max_tokens = _reported_limit(message, max_tokens) or max_tokens // 2
                         OUTPUT_CAPS[self._cap_key] = max_tokens
                         continue
-                    adapted = [name for name in ("temperature", "max_tokens", *self.extra)
+                    optional = ("temperature",) if self.provider in ("siliconflow", "qianwen") else ("temperature", "max_tokens")
+                    adapted = [name for name in (*optional, *self.extra)
                                if name.lower() in message and name not in self.dropped]
                     if not adapted:
                         # Optional fields are the usual suspect even when the message does not name them.
@@ -364,7 +448,11 @@ class LLMClient:
             usage = {k: usage[k] + used[k] for k in usage}
             if truncated and not REASONING.sub("", text).strip():
                 # Thinking models can spend the whole budget on reasoning; ask again with more room instead.
-                cap = OUTPUT_CAPS.get(self._cap_key, 262144)
+                cap = OUTPUT_CAPS.get(self._cap_key, DEEPSEEK_MAX_OUTPUT if self.deepseek_api else 262144)
+                if self.qwen:
+                    cap = min(cap, self.qwen.limit(self.reasoning_effort))
+                if not max_tokens:
+                    raise ServiceError("硅基流动在生成正文前已截断回答，请检查模型的上下文和输出限制。")
                 if max_tokens < cap and continuations < 3:
                     continuations += 1
                     max_tokens = min(max_tokens * 2, cap)
@@ -375,7 +463,8 @@ class LLMClient:
             if not truncated:
                 break
             if continuations >= 4:
-                raise ServiceError(f"大模型输出多次被截断（单次输出上限约 {max_tokens} tokens）。可换用输出上限更大的模型。")
+                limit = f"（单次输出上限约 {max_tokens} tokens）" if max_tokens else ""
+                raise ServiceError(f"大模型输出多次被截断{limit}。可换用输出上限更大的模型。")
             continuations += 1
             if self.kimi_flash:
                 messages.append({"role": "user", "content": CONTINUE})
@@ -391,15 +480,22 @@ class LLMClient:
         body = {"model": self.model, "messages": [{"role": "system", "content": system}, *messages], "stream": False}
         # OpenAI reasoning models (gpt-5.x, o-series) only accept max_completion_tokens and the default temperature.
         reasoning = self.kimi_flash or (self.provider == "openai" and re.match(r"(gpt-5|o\d)", self.model))
-        if reasoning or "max_tokens" in self.dropped:
+        if reasoning or (self.qwen and self.qwen.completion_tokens) or "max_tokens" in self.dropped:
             body["max_completion_tokens"] = max_tokens
-        else:
+        elif max_tokens:
             body["max_tokens"] = max_tokens
         # Ark also routes opaque endpoint IDs to models with fixed sampling parameters.
-        if not reasoning and self.provider != "ark" and "temperature" not in self.dropped:
+        thinking = (self.model_effort and self.reasoning_effort != "none") or (
+            self.deepseek_api and self.deepseek_effort in ("low", "high", "max"))
+        if not reasoning and not thinking and self.provider != "ark" and "temperature" not in self.dropped:
             body["temperature"] = temperature
         body.update({name: value for name, value in self.extra.items() if name not in self.dropped})
-        if self.provider == "ark" and self.reasoning_effort == "none":
+        if self.provider == "qianwen":
+            body.update(stream=True, stream_options={"include_usage": True})
+            body.update(qwen.parameters(self.reasoning_effort))
+        elif self.provider == "siliconflow":
+            body.update(siliconflow.parameters(self.reasoning_effort))
+        elif self.provider == "ark" and self.reasoning_effort == "none":
             body["thinking"] = {"type": "disabled"}
         elif self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
@@ -413,8 +509,16 @@ class LLMClient:
                 body["reasoning_effort"] = self.deepseek_effort
         data = self._post("/chat/completions", body)
         choice = (data.get("choices") or [{}])[0]
+        if self.provider == "deepseek":
+            finish = choice.get("finish_reason")
+            if finish == "content_filter" or (choice.get("message") or {}).get("refusal"):
+                raise ServiceError("DeepSeek 内容审核拒绝了请求，未采用模型回复。")
+            if finish in ("aborted", "insufficient_system_resource", "tool_calls"):
+                raise ServiceError(f"DeepSeek 未完成正文生成（{finish}），未采用不完整的回复。")
         if self.provider == "ark" and choice.get("finish_reason") == "content_filter":
             raise ServiceError("火山方舟内容审核拦截了模型输出，未采用不完整的回复。")
+        if self.provider == "siliconflow" and choice.get("finish_reason") == "content_filter":
+            raise ServiceError("硅基流动内容审核拦截了模型输出，未采用不完整的回复。")
         content = (choice.get("message") or {}).get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
@@ -428,7 +532,7 @@ class LLMClient:
                 self.cached_tokens = getattr(self, "cached_tokens", 0) + hit
             else:
                 self.cache_unknown = True
-        if (self.provider in ("deepseek", "ark") or self.kimi_flash) and isinstance(details.get("reasoning_tokens"), int):
+        if (self.provider in ("deepseek", "ark", "qianwen", "siliconflow") or self.kimi_flash) and isinstance(details.get("reasoning_tokens"), int):
             self.reasoning_tokens = getattr(self, "reasoning_tokens", 0) + details["reasoning_tokens"]
         truncated = choice.get("finish_reason") in LENGTH_REASONS
         if self.kimi_flash and truncated and REASONING.sub("", content).strip():
@@ -448,12 +552,15 @@ class LLMClient:
             {"input": usage.get("input_tokens") or 0, "output": usage.get("output_tokens") or 0}
 
     def models(self) -> list[str]:
+        path = "/models?type=text&sub_type=chat" if self.provider == "siliconflow" else "/models"
         try:
-            response = self.session.get(self._url("/models"), headers=self._headers(), timeout=(15, 60))
+            response = self.session.get(self._url(path), headers=self._headers(), timeout=(15, 60))
         except requests.RequestException:
             raise ServiceError("无法连接大模型接口，请检查网络、代理或接口地址。") from None
         data = self._decode(response)
         rows = data.get("data") or []
+        if self.provider == "siliconflow":
+            rows = [row for row in rows if siliconflow.text_chat(row)]
         if self.provider == "ark":
             # /models also lists embedding, image and video generators. Some rows only supply an ID.
             rows = [row for row in rows if row.get("domain") in (None, "", "LLM", "VLM")

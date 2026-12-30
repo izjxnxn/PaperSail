@@ -97,6 +97,8 @@ def translation_display(settings, *, api_only=False):
 
 def _required_worker(settings):
     provider, model, _ = translation_model(settings)
+    if provider in ("qianwen", "siliconflow"):
+        return "2.10.5"
     if provider == "ark":
         return "2.10.4"
     if kimi_flash(provider, model):

@@ -351,8 +351,9 @@ class Summarizer(threading.Thread):
         elif action == "probe":
             self.emit("llm_probe", self.client().probe())
         elif action == "models":
-            models = self.client(api_only=True).models()
-            self.emit("llm_models", models)
+            client = self.client(api_only=True)
+            models = client.models()
+            self.emit("llm_models", (client.provider, models))
             self.emit("llm_probe", f"已获取 {len(models)} 个模型。")
 
     def process_one(self, *, background=False):

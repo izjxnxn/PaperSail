@@ -762,6 +762,115 @@ class CheckboxTests(unittest.TestCase):
         w.summary_agent.setCurrentIndex(w.summary_agent.findData("codex"))
         self.assertTrue(w.summary_effort.isHidden())
 
+    def test_siliconflow_qwen_prefill_reopen_and_restore_official_addresses(self):
+        from PySide6.QtWidgets import QPushButton
+        from zotero_mineru.llm import LLMClient
+        from zotero_mineru.translation import translation_model
+        from zotero_mineru.researcher import research_model
+        defaults = [("siliconflow", "https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V3.2"),
+                    ("qianwen", "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1", "qwen3.8-flash"),
+                    ("qwen", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus")]
+        w = self.window
+        for provider, base, model in defaults:
+            w.llm_provider.setCurrentIndex(w.llm_provider.findData(provider))
+            self.assertEqual((w.llm_base.text(), w.llm_model.currentText()), (base, model))
+            w.llm_key.setText("test-" + provider)
+        self.assertTrue(w.save_settings())
+        home = w.config.home
+        self.close_window()
+        self.window = w = Window(Config(home), smoke=True)
+        self.wait(lambda: len(self.window._rows) == 6)
+        reset = next(b for b in w.findChildren(QPushButton) if b.text() == "恢复默认地址")
+        for provider, base, model in defaults:
+            w.llm_provider.setCurrentIndex(w.llm_provider.findData(provider))
+            self.assertEqual((w.llm_base.text(), w.llm_model.currentText()), (base, model))
+            self.assertEqual(w.llm_key.text(), "test-" + provider)
+            w.llm_base.setText("https://example.invalid/v1")
+            w.llm_provider.setCurrentIndex(w.llm_provider.findData("deepseek"))
+            w.llm_provider.setCurrentIndex(w.llm_provider.findData(provider))
+            self.assertEqual(w.llm_base.text(), "https://example.invalid/v1")
+            reset.click()
+            self.assertEqual(w.llm_base.text(), base)
+            self.assertTrue(w.save_settings())
+            saved = Config(home)
+            for resolve in (translation_model, research_model):
+                p, selected, endpoint = resolve(saved.data)
+                client = LLMClient(p, saved.llm_keys[p], selected, endpoint)
+                self.assertEqual((client.provider, client.model, client.base), (provider, model, base))
+                self.assertEqual(client._url("/chat/completions"), base + "/chat/completions")
+
+    def test_siliconflow_text_models_switching_and_list_updates(self):
+        w = self.window
+        for box in (w.llm_provider, w.research_provider, w.translate_provider):
+            box.setCurrentIndex(box.findData("siliconflow"))
+        self.assertEqual(w.llm_base.text(), "https://api.siliconflow.cn/v1")
+        self.assertEqual(w.llm_model.currentText(), "deepseek-ai/DeepSeek-V3.2")
+        self.assertFalse(w.summary_modes["sf_switch"].isHidden())
+        w.llm_model.setCurrentText("deepseek-ai/DeepSeek-V4-Flash")
+        s = w.summary_modes["sf_level"]
+        self.assertFalse(s.isHidden())
+        s.setCurrentIndex(s.findData("max"))
+        self.assertIn("max", w._summary_notice())
+        w.translate_model.setCurrentText("Qwen/Qwen3.6-35B-A3B")
+        self.assertFalse(w.translate_efforts["sf_switch"].isHidden())
+        self.assertEqual(w.translate_efforts["sf_switch"].currentData(), "none")
+        w.research_model.setCurrentText("Pro/zai-org/GLM-5.2")
+        self.assertFalse(w.research_modes["sf_level"].isHidden())
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("qianwen"))
+        choices = ["Pro/zai-org/GLM-5.2", "new/text"]
+        w.handle_event("llm_models", ("siliconflow", choices))
+        self.assertEqual(w.llm_model.currentText(), "qwen3.8-flash")
+        self.assertEqual(w.llm_model.findText("new/text"), -1)
+        self.assertEqual(w.research_model.findText("new/text"), 1)
+        self.assertEqual(w.translate_model.findText("new/text"), 1)
+        self.assertEqual(w.translate_model.currentText(), "Qwen/Qwen3.6-35B-A3B")
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("siliconflow"))
+        self.assertEqual(w.llm_model.findText("new/text"), 1)
+        self.assertEqual(w.llm_model.currentText(), "deepseek-ai/DeepSeek-V4-Flash")
+        self.assertTrue(w.save_settings())
+        self.assertEqual(Config(w.config.home).data["summary_sf_level_effort"], "max")
+
+    def test_qwen_text_presets_separate_keys_and_task_controls(self):
+        w = self.window
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("qwen"))
+        w.llm_key.setText("dashscope-key")
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("qianwen"))
+        self.assertEqual(w.llm_base.text(), "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1")
+        self.assertEqual(w.llm_model.currentText(), "qwen3.8-flash")
+        self.assertFalse(w.llm_key.text())
+        w.llm_key.setText("beijing-key")
+        s = w.summary_modes["qwen38"]
+        t = w.translate_efforts["qwen38"]
+        self.assertFalse(s.isHidden() or t.isHidden() or w.research_modes["qwen38"].isHidden())
+        self.assertEqual((s.currentData(), t.currentData()), ("", "none"))
+        self.assertEqual(s.findData("high"), -1)
+        s.setCurrentIndex(s.findData("medium"))
+        self.assertIn("medium", w._summary_notice())
+        w.research_provider.setCurrentIndex(w.research_provider.findData("qianwen"))
+        w.research_model.setCurrentText("qwen4-max")
+        r = w.research_modes["qwen4"]
+        self.assertFalse(r.isHidden())
+        self.assertEqual(r.findData("medium"), -1)
+        r.setCurrentIndex(r.findData("high"))
+        w.llm_model.setCurrentText("qwen3.7-max")
+        self.assertTrue(s.isHidden() and t.isHidden())
+        self.assertFalse(w.summary_modes["qwen_switch"].isHidden())
+        w.llm_model.setCurrentText("qwen-long")
+        self.assertTrue(all(box.isHidden() for box in w.summary_modes.values()))
+        w.llm_model.setCurrentText("qwen3.8-flash")
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("qwen"))
+        self.assertEqual(w.llm_key.text(), "dashscope-key")
+        self.assertEqual(w.llm_model.currentText(), "qwen-plus")
+        self.assertTrue(s.isHidden() and t.isHidden())
+        self.assertFalse(r.isHidden())
+        self.assertTrue(w.save_settings())
+        saved = Config(w.config.home)
+        self.assertEqual(saved.llm_keys["qianwen"], "beijing-key")
+        self.assertEqual(saved.llm_keys["qwen"], "dashscope-key")
+        self.assertEqual(saved.data["summary_qwen38_effort"], "medium")
+        self.assertEqual(saved.data["research_qwen4_effort"], "high")
+        self.assertEqual(saved.data["translate_qwen38_effort"], "none")
+
     def test_ark_endpoint_keys_and_independent_efforts(self):
         w = self.window
         w.llm_provider.setCurrentIndex(w.llm_provider.findData("deepseek"))
