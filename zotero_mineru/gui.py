@@ -32,7 +32,7 @@ from .paper_model import (CHILD_ROLE, HEADERS, PAPER_ROLE, PROGRESS_ROLE, SUMMAR
                           PaperModel, translation_percent)
 from .design import (NAME, CollectionTitle, ItemTree, PaperDelegate, PaperTable, SailMark, SettingsGroup, SettingsPage, Switch,
                      app_icon, apply_theme, button, color, icon, label, panel, search_box)
-from .llm import (PROVIDERS, DEEPSEEK_EFFORTS, KIMI_EFFORTS, TRANSLATE_EFFORTS,
+from .llm import (PROVIDERS, ARK_EFFORTS, DEEPSEEK_EFFORTS, KIMI_EFFORTS, TRANSLATE_EFFORTS,
                   kimi_flash, membership_summary, translation_effort_key)
 from .agent_discovery import spec
 from .agent_ui import AgentPanel, TaskModels, task_choice
@@ -63,6 +63,15 @@ def deepseek_choice(*, revision=False):
     for key, name in DEEPSEEK_EFFORTS.items():
         box.addItem(name + (" · " + key if key else "（当前为高）"), key)
     box.setToolTip("关闭思考会使用非思考模式。低、高、最高控制模型的思考强度。推理量计入输出，实际用量随任务变化。")
+    return box
+
+
+def ark_choice():
+    box = ChoiceBox()
+    for key, name in ARK_EFFORTS.items():
+        box.addItem(f"{name} · {key}" if key and key != "none" else name, key)
+    box.setToolTip("服务默认不指定思考模式。关闭思考会发送 thinking.type=disabled。"
+                   "其他档位按模型支持的 reasoning_effort 生效，部分模型会映射到相近档位。")
     return box
 
 
@@ -690,6 +699,8 @@ class Window(QMainWindow):
         form.addRow("大模型", model_row)
         self.research_effort = deepseek_choice()
         form.addRow("DeepSeek 推理强度", self.research_effort)
+        self.research_ark = ark_choice()
+        form.addRow("方舟综述推理强度", self.research_ark)
         self.research_effort_form = form
         key_hint = QLabel("API Key 和接口地址使用“设置 → AI 论文总结”中该服务商的配置。综述需要读入大量资料，建议选用上下文较长的模型。")
         key_hint.setObjectName("muted")
@@ -1008,7 +1019,7 @@ class Window(QMainWindow):
         self.llm_provider.currentIndexChanged.connect(self._provider_changed)
         form.addRow("API 服务商", self.llm_provider)
         self.llm_base = QLineEdit()
-        self.llm_base.setPlaceholderText("OpenAI 兼容接口填到 /v1 为止，例如 https://api.example.com/v1")
+        self.llm_base.setPlaceholderText("填写服务商的 Base URL，不含 /chat/completions")
         reset = QPushButton("恢复默认地址")
         reset.clicked.connect(lambda: self.llm_base.setText(PROVIDERS[self.llm_provider.currentData()][2]))
         base_row = QHBoxLayout()
@@ -1036,6 +1047,13 @@ class Window(QMainWindow):
         model_row.addWidget(fetch)
         model_row.addWidget(test)
         form.addRow("模型", model_row)
+        ark_hint = QLabel("填写方舟 API Key。模型可选已开通的模型 ID，也可直接粘贴 ep- 开头的推理接入点 ID。"
+                          "读取论文插图时请选择支持图片输入的模型。")
+        ark_hint.setObjectName("muted")
+        ark_hint.setWordWrap(True)
+        form.addRow(ark_hint)
+        self.summary_ark = ark_choice()
+        form.addRow("方舟总结推理强度", self.summary_ark)
         self.summary_effort = deepseek_choice()
         form.addRow("DeepSeek 推理强度", self.summary_effort)
         self.summary_kimi = {service: kimi_choice(service) for service in KIMI_EFFORTS}
@@ -1050,6 +1068,9 @@ class Window(QMainWindow):
             api = self.llm_provider.currentData()
             enabled = api=="deepseek" and not self.summary_agent.currentData()
             form.setRowVisible(self.summary_effort, enabled)
+            ark = api == "ark" and not self.summary_agent.currentData()
+            form.setRowVisible(ark_hint, ark)
+            form.setRowVisible(self.summary_ark, ark)
             service = kimi_flash(api, self.llm_model.currentText()) if not self.summary_agent.currentData() else ""
             for name, box in self.summary_kimi.items():
                 form.setRowVisible(box, service == name)
@@ -1057,6 +1078,7 @@ class Window(QMainWindow):
             fetch.setEnabled(api != "kimi_code")
             research = self.research_provider.currentData() or api
             self.research_effort_form.setRowVisible(self.research_effort, research=="deepseek")
+            self.research_effort_form.setRowVisible(self.research_ark, research == "ark")
         self.summary_concurrency = NumberBox()
         self.summary_concurrency.setRange(1, MAX_SUMMARY_CONCURRENCY)
         self.summary_concurrency.setSuffix(" 篇")
@@ -1168,7 +1190,7 @@ class Window(QMainWindow):
         model_row.addWidget(self.translate_model, 1)
         form.addRow("大模型", model_row)
         self.translate_effort = deepseek_choice()
-        self.translate_efforts = {"deepseek": self.translate_effort,
+        self.translate_efforts = {"deepseek": self.translate_effort, "ark": ark_choice(),
                                   **{service: kimi_choice(service) for service in KIMI_EFFORTS}}
         for box in self.translate_efforts.values():
             form.addRow("翻译推理强度", box)
@@ -1184,6 +1206,10 @@ class Window(QMainWindow):
         key_hint.setObjectName("muted")
         key_hint.setWordWrap(True)
         form.addRow(key_hint)
+        ark_hint = QLabel("方舟双语 PDF 需要 BabelDocWorker 2.10.4 或更高版本。可在“关于与更新”中启用随包引擎。")
+        ark_hint.setObjectName("muted")
+        ark_hint.setWordWrap(True)
+        form.addRow(ark_hint)
         member_hint = QLabel("Kimi Code 使用会员密钥。手动批量提交后逐篇翻译，下方请求数控制单篇内部并发。"
                              "会员额度和并发限制由 Kimi 决定，限额后不会改用付费接口。")
         member_hint.setObjectName("muted")
@@ -1212,6 +1238,7 @@ class Window(QMainWindow):
                 model = (self.llm_model.currentText() if provider == self.llm_provider.currentData()
                          else self.config.data["llm_models"].get(provider, ""))
             active = translation_effort_key(provider, model)
+            form.setRowVisible(ark_hint, not local and active == "ark")
             form.setRowVisible(member_hint, not local and active == "kimi_code")
             for key, box in self.translate_efforts.items():
                 form.setRowVisible(box, not local and active == key)
@@ -1509,6 +1536,8 @@ class Window(QMainWindow):
         images += "全文分段或图表分批会增加调用。"
         if self.llm_provider.currentData()=="deepseek":
             images += "推理强度为"+self.summary_effort.currentText()+"。"
+        elif self.llm_provider.currentData() == "ark":
+            images += "总结推理强度为" + self.summary_ark.currentText() + "。"
         elif service := kimi_flash(self.llm_provider.currentData(), self.llm_model.currentText()):
             images += "总结推理强度为" + self.summary_kimi[service].currentText() + "。"
             if service == "kimi_code":
@@ -1648,6 +1677,8 @@ class Window(QMainWindow):
         for task in ("summary","research"):
             control = getattr(self,task+"_effort")
             control.setCurrentIndex(max(0,control.findData(d[task+"_deepseek_effort"])))
+            ark = getattr(self, task + "_ark")
+            ark.setCurrentIndex(max(0, ark.findData(d[task + "_ark_effort"])))
         for service, box in self.summary_kimi.items():
             value = d[f"summary_{service}_effort"]
             box.setCurrentIndex(box.findData(value if value in KIMI_EFFORTS[service] else "high"))
@@ -1762,6 +1793,8 @@ class Window(QMainWindow):
             self.config.data.update({
                 "llm_provider": self.llm_provider.currentData(), "summary_depth": "bilingual",
                 "summary_deepseek_effort": self.summary_effort.currentData(),
+                "summary_ark_effort": self.summary_ark.currentData(),
+                "research_ark_effort": self.research_ark.currentData(),
                 **{f"summary_{key}_effort": box.currentData() for key, box in self.summary_kimi.items()},
                 "research_deepseek_effort": self.research_effort.currentData(),
                 "summary_part_tokens": self.part_tokens.value(),

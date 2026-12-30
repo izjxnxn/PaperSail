@@ -98,6 +98,18 @@ class LLMClientTests(unittest.TestCase):
         self.assertEqual((body["max_tokens"], body["temperature"]), (2000, 0.2))
         self.assertEqual(client.models(), ["model-a", "model-b"])
 
+    def test_ark_chat_probe_and_model_listing_over_http(self):
+        client = LLMClient("ark", "ark-test", "ep-test", self.base + "/api/v3/chat/completions/")
+        self.assertIn("连接成功", client.probe())
+        self.assertEqual(client.models(), ["model-a", "model-b"])
+        post, get = self.server.requests
+        self.assertEqual(post[:2], ("POST", "/api/v3/chat/completions"))
+        self.assertEqual(get[:2], ("GET", "/api/v3/models"))
+        for request in (post, get):
+            self.assertEqual(request[2]["Authorization"], "Bearer ark-test")
+        self.assertEqual(post[3]["model"], "ep-test")
+        self.assertFalse({"temperature", "thinking", "reasoning_effort"} & post[3].keys())
+
     def test_output_unlimited_by_default_and_learns_model_ceiling(self):
         from zotero_mineru import llm
         llm.OUTPUT_CAPS.clear()

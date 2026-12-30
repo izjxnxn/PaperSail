@@ -762,6 +762,39 @@ class CheckboxTests(unittest.TestCase):
         w.summary_agent.setCurrentIndex(w.summary_agent.findData("codex"))
         self.assertTrue(w.summary_effort.isHidden())
 
+    def test_ark_endpoint_keys_and_independent_efforts(self):
+        w = self.window
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("deepseek"))
+        w.llm_key.setText("original-key")
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("ark"))
+        self.assertEqual(w.llm_base.text(), "https://ark.cn-beijing.volces.com/api/v3")
+        self.assertEqual(w.llm_key.text(), "")
+        self.assertTrue(w.llm_model.currentText().startswith("doubao-seed-"))
+        w.llm_model.setCurrentText("ep-20261230120000-test")
+        w.llm_key.setText("ark-test-key")
+        for box, value in ((w.summary_ark, "high"), (w.research_ark, "low"), (w.translate_efforts["ark"], "none")):
+            self.assertFalse(box.isHidden())
+            self.assertEqual(box.currentData(), "")
+            box.setCurrentIndex(box.findData(value))
+        self.assertIn("high", w._summary_notice())
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("deepseek"))
+        self.assertTrue(w.summary_ark.isHidden() and w.research_ark.isHidden())
+        self.assertEqual(w.llm_key.text(), "original-key")
+        w.translate_provider.setCurrentIndex(w.translate_provider.findData("ark"))
+        w.research_provider.setCurrentIndex(w.research_provider.findData("ark"))
+        self.assertFalse(w.translate_efforts["ark"].isHidden() or w.research_ark.isHidden())
+        w.llm_provider.setCurrentIndex(w.llm_provider.findData("ark"))
+        self.assertEqual(w.llm_model.currentText(), "ep-20261230120000-test")
+        self.assertTrue(w.save_settings())
+        saved = Config(w.config.home)
+        self.assertEqual(saved.llm_keys["ark"], "ark-test-key")
+        self.assertEqual(saved.llm_keys["deepseek"], "original-key")
+        self.assertEqual(saved.data["llm_models"]["ark"], "ep-20261230120000-test")
+        self.assertEqual([saved.data[t+"_ark_effort"] for t in ("summary", "research", "translate")],
+                         ["high", "low", "none"])
+        w.summary_agent.setCurrentIndex(w.summary_agent.findData("codex"))
+        self.assertTrue(w.summary_ark.isHidden())
+
     def test_kimi_separate_keys_efforts_and_batch_size(self):
         w = self.window
         w.summary_concurrency.setValue(7)

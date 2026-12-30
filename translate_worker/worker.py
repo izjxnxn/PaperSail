@@ -36,7 +36,7 @@ else:
 sys.modules["pymupdf.layout"] = None
 
 PROMPT_VERSION = "zmt-292"
-WORKER_VERSION = "2.10.3"
+WORKER_VERSION = "2.10.4"
 STAGES = {  # BabelDOC stage names → what the user sees
     "Parse PDF and Create Intermediate Representation": "解析 PDF", "DetectScannedFile": "检查是否扫描版",
     "Parse Page Layout": "识别版面", "Parse Paragraphs": "识别段落", "Parse Formulas and Styles": "识别公式与样式",

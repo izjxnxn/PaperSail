@@ -334,6 +334,20 @@ class TranslatorFlowTests(unittest.TestCase):
         self.assertEqual(row["translation_status"], "已有双语")
         self.assertEqual(row["translations"][0]["filename"], "双语_Liu 等_Phase-field fracture.pdf")
 
+    def test_ark_job_uses_translation_key_and_does_not_write_it_into_job(self):
+        translator = self.translator(llm_provider="deepseek", translate_provider="ark",
+                                     translate_model="ep-test", translate_ark_effort="none")
+        translator.keys.update(ark="ark-secret")
+        with mock.patch("zotero_mineru.translation.shutil.rmtree"):
+            translator.handle("enqueue", [("PAPER001", "Phase-field fracture")])
+            translator.process_one()
+        seen = json.loads((self.root / "work/translations/PAPER001/out/seen.json").read_text(encoding="utf8"))
+        self.assertEqual(seen["key"], "ark-secret")
+        job = seen["job"]
+        self.assertEqual((job["provider"], job["model"], job["translate_ark_effort"]), ("ark", "ep-test", "none"))
+        self.assertNotIn("ark-secret", json.dumps(job))
+        self.assertNotIn("translate_deepseek_effort", job)
+
     def test_kimi_membership_job_has_independent_effort_and_key(self):
         translator = self.translator(llm_provider="moonshot", translate_provider="kimi_code",
                                      translate_kimi_code_effort="max", summary_kimi_code_effort="low")

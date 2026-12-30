@@ -19,7 +19,7 @@ from tools.audit_release import Audit
 class ResourceTests(unittest.TestCase):
     def test_worker_download_uses_the_published_release(self):
         self.assertEqual(resources.WORKER_URL,
-                         "https://github.com/izjxnxn/PaperSail/releases/download/v4.0.7/BabelDocWorker-2.10.3-Windows-x64.zip")
+                         "https://github.com/izjxnxn/PaperSail/releases/download/v4.0.12/BabelDocWorker-2.10.4-Windows-x64.zip")
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

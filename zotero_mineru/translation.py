@@ -95,9 +95,18 @@ def translation_display(settings, *, api_only=False):
     return label
 
 
-def effort_upgrade_message(settings):
+def _required_worker(settings):
     provider, model, _ = translation_model(settings)
-    minimum = "2.10.1" if kimi_flash(provider, model) else "2.9.2"
+    if provider == "ark":
+        return "2.10.4"
+    if kimi_flash(provider, model):
+        return "2.10.1"
+    if translation_effort(settings, provider, model) != translation_effort({}, provider, model):
+        return "2.9.2"
+
+
+def effort_upgrade_message(settings):
+    minimum = _required_worker(settings)
     return f"所选模型和推理强度需要 BabelDocWorker {minimum} 或更高版本。请在设置 → 关于与更新中升级引擎。"
 
 
@@ -106,12 +115,9 @@ def effort_requires_upgrade(command, settings):
     if not command or settings.get("translate_agent") or Path(command[0]) != installed_worker():
         return False
     from .updates import newer
-    provider, model, _ = translation_model(settings)
+    minimum = _required_worker(settings)
     version = Path(command[0]).parent.parent.name
-    if kimi_flash(provider, model):
-        return newer("2.10.1", version)
-    return (translation_effort(settings, provider, model) != translation_effort({}, provider, model)
-            and newer("2.9.2", version))
+    return bool(minimum and newer(minimum, version))
 
 
 def selected_pages(value: str, total: int) -> list[int]:

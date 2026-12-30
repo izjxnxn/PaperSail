@@ -1,6 +1,6 @@
 """One client for mainstream LLM vendors: OpenAI-compatible Chat Completions plus Anthropic Messages.
 
-DeepSeek, Qwen (阿里云百炼), Xiaomi MiMo, Kimi, GLM, Gemini, SiliconFlow, OpenRouter and Ollama all speak the
+DeepSeek, Volcengine Ark, Qwen, Xiaomi MiMo, Kimi, GLM, Gemini, SiliconFlow, OpenRouter and Ollama all speak the
 OpenAI Chat Completions dialect, so two protocols cover every provider; model names stay user-editable.
 Truncation, reasoning-tag and parameter handling follow zotero-AI-Butler's provider layer.
 """
@@ -17,6 +17,8 @@ from .clients import ServiceError, safe_message
 # key: (label, protocol, default base URL, suggested models — the first is the default)
 PROVIDERS = {
     "deepseek": ("DeepSeek（深度求索）", "openai", "https://api.deepseek.com", ["deepseek-flash", "deepseek-v4-pro"]),
+    "ark": ("火山方舟（豆包）", "openai", "https://ark.cn-beijing.volces.com/api/v3",
+            ["doubao-seed-2-2-turbo-261215", "doubao-seed-2-1-pro-260915", "doubao-seed-2-1-lite-260915"]),
     "qwen": ("通义千问（阿里云百炼）", "openai", "https://dashscope.aliyuncs.com/compatible-mode/v1",
              ["qwen-plus", "qwen3-max", "qwen-flash", "qwen-long", "qwen3-vl-plus", "qwen-vl-max"]),
     "mimo": ("小米 MiMo", "openai", "https://api.xiaomimimo.com/v1", ["mimo-v2.5", "mimo-v2.5-pro", "mimo-v2-flash"]),
@@ -81,7 +83,8 @@ KIMI_EFFORTS = {
     "moonshot": {k: CHAT_EFFORTS[k] for k in ("low", "medium", "high", "xhigh", "max")},
     "kimi_code": {k: CHAT_EFFORTS[k] for k in ("low", "high", "max")},
 }
-TRANSLATE_EFFORTS = {"deepseek": DEEPSEEK_EFFORTS, "openai": CHAT_EFFORTS, "custom": CHAT_EFFORTS,
+ARK_EFFORTS = {k: CHAT_EFFORTS[k] for k in ("", "none", "low", "medium", "high", "xhigh", "max")}
+TRANSLATE_EFFORTS = {"deepseek": DEEPSEEK_EFFORTS, "ark": ARK_EFFORTS, "openai": CHAT_EFFORTS, "custom": CHAT_EFFORTS,
                      **KIMI_EFFORTS}
 
 
@@ -126,6 +129,9 @@ def translation_client(settings, provider, key, model, base, *, timeout=600):
 
 def effort_args(settings, provider, task="summary"):
     """Resolve task-specific parameters without borrowing the translation choice."""
+    if provider == "ark":
+        value = settings.get(f"{task}_ark_effort", "")
+        return {"reasoning_effort": value} if value else {}
     service = kimi_flash(provider, settings.get("llm_models", {}).get(provider))
     if task == "summary" and service:
         return {"reasoning_effort": settings.get(f"summary_{service}_effort", "high")}
@@ -157,6 +163,10 @@ class LLMClient:
         if self.kimi_flash:
             self.model = PROVIDERS[self.kimi_flash][3][0]
         self.base = (base or default_base).strip().rstrip("/")
+        if provider == "ark":
+            self.base = self.base.removesuffix("/chat/completions")
+            if self.reasoning_effort not in ARK_EFFORTS:
+                raise ServiceError("火山方舟推理强度无效，请重新选择。")
         if provider in KIMI_EFFORTS or self.kimi_flash:
             host = urlsplit(self.base).hostname
             if (provider == "kimi_code" or self.kimi_flash == "kimi_code") and host in ("api.moonshot.cn", "api.moonshot.ai"):
@@ -237,6 +247,12 @@ class LLMClient:
         detail = (error.get("message") if isinstance(error, dict) else error) \
             or (data.get("message") if isinstance(data, dict) else "") or response.text[:300]
         detail = safe_message(str(detail), self.key)
+        if self.provider == "ark" and response.status_code in (401, 403, 404):
+            hint = {401: "请核对方舟 API Key",
+                    403: "请检查模型开通状态和 API Key 权限",
+                    404: "请核对接口地址、模型 ID 或 ep- 开头的推理接入点 ID 及访问权限"}[response.status_code]
+            raise ServiceError(f"火山方舟返回 HTTP {response.status_code}，{hint}。{detail}",
+                               auth=response.status_code in (401, 403))
         if self.kimi_flash == "kimi_code" and response.status_code in (401, 403, 429):
             hint = {401: "请核对 Kimi Code 控制台创建的会员密钥",
                     403: "请核对会员模型权限和客户端使用权限",
@@ -379,10 +395,13 @@ class LLMClient:
             body["max_completion_tokens"] = max_tokens
         else:
             body["max_tokens"] = max_tokens
-        if not reasoning and "temperature" not in self.dropped:
+        # Ark also routes opaque endpoint IDs to models with fixed sampling parameters.
+        if not reasoning and self.provider != "ark" and "temperature" not in self.dropped:
             body["temperature"] = temperature
         body.update({name: value for name, value in self.extra.items() if name not in self.dropped})
-        if self.reasoning_effort:
+        if self.provider == "ark" and self.reasoning_effort == "none":
+            body["thinking"] = {"type": "disabled"}
+        elif self.reasoning_effort:
             body["reasoning_effort"] = self.reasoning_effort
         if self.deepseek_effort:
             # Explicit user choices must never be silently removed by optional-field negotiation.
@@ -394,6 +413,8 @@ class LLMClient:
                 body["reasoning_effort"] = self.deepseek_effort
         data = self._post("/chat/completions", body)
         choice = (data.get("choices") or [{}])[0]
+        if self.provider == "ark" and choice.get("finish_reason") == "content_filter":
+            raise ServiceError("火山方舟内容审核拦截了模型输出，未采用不完整的回复。")
         content = (choice.get("message") or {}).get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
@@ -407,7 +428,7 @@ class LLMClient:
                 self.cached_tokens = getattr(self, "cached_tokens", 0) + hit
             else:
                 self.cache_unknown = True
-        if (self.provider == "deepseek" or self.kimi_flash) and isinstance(details.get("reasoning_tokens"), int):
+        if (self.provider in ("deepseek", "ark") or self.kimi_flash) and isinstance(details.get("reasoning_tokens"), int):
             self.reasoning_tokens = getattr(self, "reasoning_tokens", 0) + details["reasoning_tokens"]
         truncated = choice.get("finish_reason") in LENGTH_REASONS
         if self.kimi_flash and truncated and REASONING.sub("", content).strip():
@@ -432,7 +453,12 @@ class LLMClient:
         except requests.RequestException:
             raise ServiceError("无法连接大模型接口，请检查网络、代理或接口地址。") from None
         data = self._decode(response)
-        return sorted({row.get("id", "") for row in data.get("data") or [] if row.get("id")})
+        rows = data.get("data") or []
+        if self.provider == "ark":
+            # /models also lists embedding, image and video generators. Some rows only supply an ID.
+            rows = [row for row in rows if row.get("domain") in (None, "", "LLM", "VLM")
+                    and "text" in ((row.get("modalities") or {}).get("output_modalities") or ["text"])]
+        return sorted({row["id"] for row in rows if row.get("id")})
 
     def probe(self) -> str:
         text, _ = self.chat("你是连通性测试助手。", "请只回复：OK", max_tokens=1024)

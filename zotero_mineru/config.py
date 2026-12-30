@@ -79,6 +79,7 @@ DEFAULTS = {
     "llm_provider": "deepseek", "llm_bases": {}, "llm_models": {},
     "summary_deepseek_effort": "high", "revision_deepseek_effort": "high", "research_deepseek_effort": "",
     "summary_moonshot_effort": "high", "translate_moonshot_effort": "low",
+    "summary_ark_effort": "", "translate_ark_effort": "", "research_ark_effort": "",
     "summary_kimi_code_effort": "high", "translate_kimi_code_effort": "low",
     "summary_aliases": "",
     "summary_agent": "", "translate_agent": "", "agent_paths": {}, "agent_models": {}, "agent_efforts": {},
